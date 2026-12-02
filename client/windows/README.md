@@ -7,7 +7,7 @@ Ce dossier contient tout ce qu'il faut pour utiliser une boîte NeonRelay sans
 | Fichier | Rôle |
 |---|---|
 | `windows/install.cmd` / `install.ps1` | Installation, une seule fois, sans droits administrateur |
-| `windows/uninstall.cmd` / `uninstall.ps1` | Désinstallation complète |
+| `windows/uninstall.cmd` / `uninstall.ps1` | Désinstallation complète (ou, plus simple : `neonrelay uninstall` dans une console) |
 | `neonrelay.py` *(commun Windows/Linux)* | Le client : canal chiffré de bout en bout, en un seul fichier |
 | `openssl-tls.cnf` *(commun)* | TLS 1.3 + échange de clés ML-KEM obligatoire |
 

@@ -21,7 +21,8 @@
    7 secondes sans toucher le clavier = canal ouvert **sans PIN**.
 4. Taper un message puis Entrée pour l'envoyer ; `Ctrl+C` pour quitter.
 
-Désinstaller : `bash client/linux/uninstall.sh`.
+Désinstaller : `neonrelay uninstall` (confirmation ; `--tout` efface aussi la config ; les fichiers reçus sont
+toujours gardés). Équivalent sans le client : `bash client/linux/uninstall.sh`.
 
 ## Ce que fait `install.sh`
 

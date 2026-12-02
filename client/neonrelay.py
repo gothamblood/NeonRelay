@@ -16,7 +16,9 @@ Usage :
                                         #  cle-windows.ino et cle-linux.ino ; avec --amorce,
                                         #  le Digispark Windows installe le client si absent)
     python neonrelay.py claviers        # dispositions de clavier prises en charge
-    python neonrelay.py config          # fichier de config (fichiers reçus : autosave, dossier)
+    python neonrelay.py config          # fichier de config (fichiers reçus : autosave, dossier, debit)
+    python neonrelay.py uninstall [--tout] [-y]
+                                        # désinstalle le client (--tout : config aussi ; jamais les fichiers reçus)
 
 Canal bruité (/channel, format de trame v2) : une trame de 512 octets toutes
 les 0,2 s dans chaque sens, vraie ou fausse, chiffrée XSalsa20-Poly1305 puis
@@ -3248,6 +3250,91 @@ def cmd_config(_args) -> int:
     return 0
 
 
+def install_dir() -> str:
+    """Dossier d'installation attendu (celui que créent install.sh / install.ps1)."""
+    if os.name == "nt":
+        return os.path.join(os.environ.get("LOCALAPPDATA", ""), "NeonRelay")
+    return os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share"),
+                        "NeonRelay")
+
+
+_LAUNCHER_MARKER = "# NeonRelay launcher"
+
+
+def cmd_uninstall(args) -> int:
+    """Désinstalle le client installé : le dossier NeonRelay et la commande
+    « neonrelay » (Linux : ~/.local/bin/neonrelay ; Windows : retiré du PATH
+    utilisateur). --tout : aussi le fichier de config. Les fichiers REÇUS ne
+    sont jamais supprimés. Refuse si ce client ne tourne pas depuis une
+    installation (dépôt de développement, copie ailleurs)."""
+    dest = install_dir()
+    here = os.path.realpath(CLIENT_DIR)
+    if not dest or os.path.normcase(here) != os.path.normcase(os.path.realpath(dest)):
+        print(f"❌ Ce client ne tourne pas depuis une installation ({here}) : rien n'est supprimé.\n"
+              f"   This client is not running from an installation: nothing removed.", file=sys.stderr)
+        return 1
+    launcher = os.path.join(os.path.expanduser("~"), ".local", "bin", "neonrelay")
+    cfg_dir = os.path.dirname(config_path())
+    received = load_config()["dossier"]
+    print("Désinstallation de NeonRelay / Uninstalling NeonRelay :")
+    print(f"   - {dest}")
+    print(f"   - {launcher}" if os.name != "nt" else
+          f"   - {os.path.join(dest, 'bin')} (retiré du PATH / removed from PATH)")
+    if args.tout:
+        print(f"   - {cfg_dir} (config)")
+    print(f"   Conservés / Kept : fichiers reçus / received files ({received})"
+          + ("" if args.tout else f", config ({cfg_dir}) — --tout pour l'effacer aussi / to delete it too"))
+    if not args.oui:
+        try:
+            if input("   Entrée pour confirmer, autre chose pour annuler / "
+                     "Enter to confirm, anything else to cancel : ") != "":
+                print("   Annulé / Cancelled.")
+                return 1
+        except EOFError:
+            print("   Annulé / Cancelled.")
+            return 1
+    import shutil
+    if args.tout and os.path.isdir(cfg_dir):
+        shutil.rmtree(cfg_dir, ignore_errors=True)
+    if os.name == "nt":
+        import subprocess
+        import winreg
+        bin_dir = os.path.join(dest, "bin")
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0,
+                                winreg.KEY_READ | winreg.KEY_SET_VALUE) as k:
+                value, kind = winreg.QueryValueEx(k, "Path")
+                kept = [x for x in value.split(";") if x and os.path.normcase(x) != os.path.normcase(bin_dir)]
+                winreg.SetValueEx(k, "Path", 0, kind, ";".join(kept))
+        except OSError:
+            pass
+        # Python tourne depuis ce dossier : Windows refuse de l'effacer tant
+        # que le processus vit. Un cmd détaché attend notre fin puis l'efface.
+        subprocess.Popen(f'cmd /c ping -n 3 127.0.0.1 >nul & rmdir /s /q "{dest}"',
+                         creationflags=0x00000008 | 0x00000200,   # DETACHED_PROCESS | NEW_PROCESS_GROUP
+                         close_fds=True, cwd=os.environ.get("TEMP") or None)
+        print("Client NeonRelay désinstallé (dossier effacé dans quelques secondes) / uninstalled.")
+        return 0
+    try:
+        with open(launcher, encoding="utf-8", errors="replace") as fh:
+            ours = _LAUNCHER_MARKER in fh.read(4096)
+    except OSError:
+        ours = None
+    if ours:
+        os.unlink(launcher)
+    elif ours is False:
+        print(f"   {launcher} n'a pas été créé par l'installeur : laissé en place / left in place.")
+    # Sous Linux, effacer les fichiers du Python en cours d'exécution est sans
+    # danger : le processus garde ce qu'il a déjà ouvert jusqu'à sa fin.
+    shutil.rmtree(dest, ignore_errors=True)
+    parent = os.path.dirname(dest)
+    for leftover in os.listdir(parent) if os.path.isdir(parent) else ():
+        if leftover.startswith((".NeonRelay.new.", ".NeonRelay.old.")):
+            shutil.rmtree(os.path.join(parent, leftover), ignore_errors=True)
+    print("Client NeonRelay désinstallé / uninstalled.")
+    return 0
+
+
 def cmd_keyboards(_args) -> int:
     for code, (label, _) in KEYBOARDS.items():
         print(f"{code:10}  {label}")
@@ -3280,12 +3367,15 @@ def main(argv=None) -> int:
                     help="NOM-test-clavier-windows.ino / -linux.ino (défaut : cle)")
     sub.add_parser("claviers", help="liste les dispositions de clavier prises en charge")
     sub.add_parser("make-pin", help="(opérateur) tire un PIN de 12 caractères à imprimer")
-    sub.add_parser("config", help="fichier de config (fichiers reçus : autosave, dossier)")
+    sub.add_parser("config", help="fichier de config (fichiers reçus : autosave, dossier, debit)")
+    un = sub.add_parser("uninstall", help="désinstalle le client (garde les fichiers reçus)")
+    un.add_argument("--tout", "--all", action="store_true", help="efface aussi le fichier de config")
+    un.add_argument("-y", "--oui", "--yes", action="store_true", help="sans confirmation")
     args = parser.parse_args(argv)
 
     handler = {"check-key": cmd_check, "make-key": cmd_make, "claviers": cmd_keyboards,
                "make-pin": cmd_make_pin, "test-clavier": cmd_test_keyboard,
-               "config": cmd_config}.get(args.cmd, cmd_run)
+               "config": cmd_config, "uninstall": cmd_uninstall}.get(args.cmd, cmd_run)
     try:
         return handler(args)
     except CertError as exc:

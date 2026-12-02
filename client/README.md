@@ -13,6 +13,15 @@ Utiliser une boîte NeonRelay sans `git` ni compétence technique : **une clé**
 Les installeurs vont chercher `neonrelay.py` et `openssl-tls.cnf` dans ce
 dossier : garder le dossier `client` complet.
 
+## Désinstaller / Uninstall
+
+`neonrelay uninstall` : efface le client installé et la commande `neonrelay`
+(Windows : retirée du PATH utilisateur), après confirmation. `--tout` efface
+aussi le fichier de config ; `-y` sans confirmation. Les fichiers **reçus** ne
+sont jamais supprimés. Refuse de tourner depuis une copie qui n'est pas une
+installation (dépôt de développement). Équivalents : `linux/uninstall.sh`,
+`windows/uninstall.cmd`.
+
 ## Commandes de la console / Console commands
 
 Une ligne qui commence par `$/` est une commande, jamais envoyée. `$$/…` envoie
