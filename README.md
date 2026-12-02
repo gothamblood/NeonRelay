@@ -190,7 +190,7 @@ frame carries one control byte (relay / hold / cancel), so the wire size never
 changes; the server only learns that a message is waiting, never its content.
 See [client/README.md](client/README.md#commandes-de-la-console--console-commands).
 
-**Noisy channel — file transfer (`$/sendfile`).** Files (1 MiB max) travel as
+**Noisy channel — file transfer (`$/sendfile`).** Files — or folders, zipped in memory first — (1 MiB max) travel as
 ordinary 512-byte frames (format v3, marked *inside* the ciphertext) that take
 the place of the fake frames: same size, same rhythm, no server change. About
 1.8 KB/s (~10 min per MiB). Missing chunks are re-requested after a silence

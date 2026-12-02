@@ -1114,6 +1114,55 @@ def write_unique(folder: str, name: str, data: bytes) -> str:
     raise OSError("trop de fichiers du même nom")
 
 
+ZIP_MAX_READ = 64 * 1024 * 1024     # octets lus au plus dans un dossier à compresser
+ZIP_MAX_FILES = 10_000
+_ZIP_DATE = (1980, 1, 1, 0, 0, 0)   # date neutre : pas d'heure de modification dans le zip
+
+
+def zip_folder(folder: str) -> tuple[str, bytes, int]:
+    """$/sendfile sur un dossier : le compresse EN MÉMOIRE (rien sur disque).
+    Renvoie (nom.zip, octets, nb de fichiers). Les liens symboliques sont
+    ignorés (rien hors du dossier), chaque entrée porte une date et des droits
+    neutres (une date de modification trahirait l'heure et le fuseau du poste).
+    ValueError si trop gros ou illisible."""
+    import io
+    import zipfile
+
+    folder = os.path.abspath(folder)
+    base = os.path.basename(folder.rstrip("/\\")) or "dossier"
+    buf = io.BytesIO()
+    count = read = 0
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        for root, dirs, files in os.walk(folder, followlinks=False):
+            dirs[:] = sorted(d for d in dirs if not os.path.islink(os.path.join(root, d)))
+            for name in sorted(files):
+                path = os.path.join(root, name)
+                if os.path.islink(path) or not os.path.isfile(path):
+                    continue
+                count += 1
+                read += os.path.getsize(path)
+                if count > ZIP_MAX_FILES or read > ZIP_MAX_READ:
+                    raise ValueError(f"dossier trop gros / folder too big ({ZIP_MAX_FILES} fichiers, "
+                                     f"{format_size(ZIP_MAX_READ)} lus au plus)")
+                rel = os.path.relpath(path, folder).replace(os.sep, "/")
+                info = zipfile.ZipInfo(f"{base}/{rel}", date_time=_ZIP_DATE)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.external_attr = 0o644 << 16
+                try:
+                    with open(path, "rb") as fh:
+                        zf.writestr(info, fh.read())
+                except OSError as exc:
+                    raise ValueError(f"illisible / unreadable : {rel} ({exc.strerror})") from None
+                if buf.tell() > FILE_MAX_BYTES:
+                    raise ValueError(f"dossier trop gros une fois compressé / folder too big once "
+                                     f"compressed ({format_size(FILE_MAX_BYTES)} max)")
+    data = buf.getvalue()
+    if len(data) > FILE_MAX_BYTES:
+        raise ValueError(f"dossier trop gros une fois compressé / folder too big once "
+                         f"compressed ({format_size(FILE_MAX_BYTES)} max)")
+    return base + ".zip", data, count
+
+
 def format_size(n: int) -> str:
     if n < 1024:
         return f"{n} o"
@@ -1853,8 +1902,9 @@ OPTIONS_TEXT = """\
                             la même commande remet à zéro / dead man: destroyed unless reset in time;
                             the same command resets it
    $/deadman -c <mdp>       annuler l'homme mort / cancel the dead man
-   $/sendfile <chemin>      envoyer un fichier (1 Mio max, ~10 min/Mio, au rythme constant) aux présents
-                            send a file (1 MiB max, ~10 min/MiB, at the constant rate) to peers online
+   $/sendfile <chemin>      envoyer un fichier ou un dossier (compressé en .zip) aux présents ;
+                            1 Mio max, ~10 min/Mio, au rythme constant
+                            send a file or a folder (zipped) to peers online; 1 MiB max, ~10 min/MiB
    $/sendfile cancel        annuler les envois de fichiers / cancel file sending
    $/files                  fichiers reçus, en cours, en attente / received, in progress, queued
    $/save <n> [chemin]      enregistrer le fichier reçu n (jamais d'écrasement) / save received file n
@@ -2259,13 +2309,19 @@ def run_channel(key: Key, pin: str = "", e2e: bytes | None = None) -> int:
             print("⚠️  aucun correspondant en ligne : fichier non envoyé / no peer online: not sent.")
             return
         try:
-            if not os.path.isfile(path):
-                raise ValueError(f"fichier introuvable / file not found : {path}")
-            if os.path.getsize(path) > FILE_MAX_BYTES:
-                raise ValueError(f"fichier trop gros / file too big ({format_size(FILE_MAX_BYTES)} max)")
-            with open(path, "rb") as fh:
-                data = fh.read(FILE_MAX_BYTES + 1)
-            job = files_out.add(os.path.basename(path), data, recipients)
+            if os.path.isdir(path):
+                print("   🗜️  dossier : compression en mémoire… / folder: compressing in memory…")
+                name, data, count = zip_folder(path)
+                print(f"   {count} fichier(s) → {name} ({format_size(len(data))})")
+            elif os.path.isfile(path):
+                if os.path.getsize(path) > FILE_MAX_BYTES:
+                    raise ValueError(f"fichier trop gros / file too big ({format_size(FILE_MAX_BYTES)} max)")
+                with open(path, "rb") as fh:
+                    data = fh.read(FILE_MAX_BYTES + 1)
+                name = os.path.basename(path)
+            else:
+                raise ValueError(f"introuvable / not found : {path}")
+            job = files_out.add(name, data, recipients)
         except (ValueError, OSError) as exc:
             print(f"❌ {exc}")
             return
