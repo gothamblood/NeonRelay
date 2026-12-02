@@ -190,6 +190,15 @@ frame carries one control byte (relay / hold / cancel), so the wire size never
 changes; the server only learns that a message is waiting, never its content.
 See [client/README.md](client/README.md#commandes-de-la-console--console-commands).
 
+**Noisy channel — file transfer (`$/sendfile`).** Files (1 MiB max) travel as
+ordinary 512-byte frames (format v3, marked *inside* the ciphertext) that take
+the place of the fake frames: same size, same rhythm, no server change. About
+1.8 KB/s (~10 min per MiB). Missing chunks are re-requested after a silence
+measured locally (no timestamps on the wire); the result is checked against the
+size and SHA-256 announced in the encrypted header. Received files stay in RAM
+until `$/save`, or are written at once with `autosave = true` in the client
+config file (`neonrelay config`).
+
 ### Token TTL (expiry)
 
 Create a token with `ttl_seconds` and it is rejected everywhere once that many
