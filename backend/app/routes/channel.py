@@ -88,6 +88,7 @@ class ChannelBroker:
     def __init__(self) -> None:
         self._subs: dict[str, dict[str, asyncio.Queue]] = {}
         self._rates: dict[asyncio.Queue, int] = {}
+        self._sender_rates: dict[str, dict[str, int]] = {}
         self._senders: dict[str, set[str]] = {}
 
     def listening(self, token_id: str, session: str) -> bool:
@@ -96,10 +97,25 @@ class ChannelBroker:
     def listeners(self, token_id: str) -> int:
         return len(self._subs.get(token_id, {}))
 
+    def listen_rate(self, token_id: str) -> int:
+        return sum(self._rates.get(q, 1) for q in self._subs.get(token_id, {}).values())
+
+    def send_rate(self, token_id: str) -> int:
+        return sum(self._sender_rates.get(token_id, {}).values())
+
+    def add_sender(self, token_id: str, session: str, rate: int) -> None:
+        self.senders(token_id).add(session)
+        self._sender_rates.setdefault(token_id, {})[session] = rate
+
     def senders(self, token_id: str) -> set[str]:
         return self._senders.setdefault(token_id, set())
 
     def drop_sender(self, token_id: str, session: str) -> None:
+        r = self._sender_rates.get(token_id)
+        if r is not None:
+            r.pop(session, None)
+            if not r:
+                del self._sender_rates[token_id]
         s = self._senders.get(token_id)
         if s is not None:
             s.discard(session)
@@ -174,6 +190,9 @@ async def channel_down(token_id: str, request: Request):
     if channel_broker.listeners(token.id) >= settings.CHANNEL_MAX_LISTENERS:
         log_action("channel.down.refused", token=token.id, reason="cap")
         raise _refuse(status.HTTP_429_TOO_MANY_REQUESTS, "Too many listeners for this box.")
+    if channel_broker.listen_rate(token.id) + rate > settings.CHANNEL_MAX_BOX_RATE:
+        log_action("channel.down.refused", token=token.id, reason="rate-cap")
+        raise _refuse(status.HTTP_429_TOO_MANY_REQUESTS, "Session rates too high for this box.")
     queue = channel_broker.subscribe(token.id, sid, rate)
     for held in channel_stash.pop_for(token.id, sid):  # $/stashserver : livré d'abord
         queue.put_nowait(held)
@@ -224,7 +243,10 @@ async def channel_up(token_id: str, request: Request):
     if len(senders) >= settings.CHANNEL_MAX_SENDERS:
         log_action("channel.up.refused", token=token.id, reason="cap")
         raise _refuse(status.HTTP_429_TOO_MANY_REQUESTS, "Too many senders for this box.")
-    senders.add(sid)
+    if channel_broker.send_rate(token.id) + rate > settings.CHANNEL_MAX_BOX_RATE:
+        log_action("channel.up.refused", token=token.id, reason="rate-cap")
+        raise _refuse(status.HTTP_429_TOO_MANY_REQUESTS, "Session rates too high for this box.")
+    channel_broker.add_sender(token.id, sid, rate)
     size = settings.CHANNEL_FRAME_BYTES
     unit = 1 + size                       # octet de contrôle + trame
     buf = bytearray()

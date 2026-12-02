@@ -8,17 +8,18 @@ certificat du serveur, passphrase E2E. Aucun autre fichier n'est nécessaire,
 
 Usage :
     python neonrelay.py                 # demande la clé, puis le PIN (optionnel), ouvre le canal
+    python neonrelay.py --rate 10       # idem, débit de session 10 (discret) pour cette session seulement
     python neonrelay.py check-key       # décode une clé, affiche son contenu public
     python neonrelay.py make-pin        # (opérateur) tire un PIN de 12 caractères à imprimer
     python neonrelay.py make-key --base https://IP:8000 --cert cert.pem [--creds last-token.env]
-                                 [--clavier ca-multi --ino cle] [--amorce URL]
+                                 [--keyboard ca-multi --ino cle] [--bootstrap URL]
                                         # (opérateur) fabrique la clé (+ firmwares Digispark
                                         #  cle-windows.ino et cle-linux.ino ; avec --amorce,
                                         #  le Digispark Windows installe le client si absent)
-    python neonrelay.py claviers        # dispositions de clavier prises en charge
+    python neonrelay.py keyboards       # dispositions de clavier prises en charge
     python neonrelay.py config          # fichier de config (fichiers reçus : autosave, dossier, debit)
-    python neonrelay.py uninstall [--tout] [-y]
-                                        # désinstalle le client (--tout : config aussi ; jamais les fichiers reçus)
+    python neonrelay.py uninstall [--all] [-y]
+                                        # désinstalle le client (--all : config aussi ; jamais les fichiers reçus)
 
 Canal bruité (/channel, format de trame v2) : une trame de 512 octets toutes
 les 0,2 s dans chaque sens, vraie ou fausse, chiffrée XSalsa20-Poly1305 puis
@@ -579,7 +580,7 @@ def digispark_sketch(key_text: str, clavier: str, python_delay_ms: int,
         launch = enc("neonrelay")
         sequence = f"{shortcut} → « neonrelay » → Entrée → attente → clé → Entrée"
 
-    return f"""// NeonRelay — firmware Digispark ({os_label}) généré par : neonrelay.py make-key --clavier {clavier}
+    return f"""// NeonRelay — firmware Digispark ({os_label}) généré par : neonrelay.py make-key --keyboard {clavier}
 // Disposition clavier visée ({os_label}) : {label}
 //
 // ⚠️ CE FICHIER CONTIENT LA CLÉ COMPLÈTE : aussi secret que le Digispark lui-même.
@@ -629,7 +630,7 @@ def windows_test_sketch(bootstrap: str) -> str:
     là même où la vraie clé tape : Win+R → cmd → « rem » + commande d'amorçage
     complète, SANS Entrée (rien n'est exécuté)."""
     line = windows_test_line(bootstrap)
-    return f"""// NeonRelay — TEST DE FRAPPE WINDOWS (sans clé) généré par : neonrelay.py test-clavier
+    return f"""// NeonRelay — TEST DE FRAPPE WINDOWS (sans clé) généré par : neonrelay.py test-keyboard
 // Frappe universelle : codes Alt, quelle que soit la disposition du clavier.
 //
 // Win+R → cmd → « rem » + commande d'amorçage complète, SANS Entrée (rien
@@ -692,7 +693,7 @@ def keyboard_test_sketch(bootstrap: str, clavier: str, target: str = "windows") 
         open_ms, ready_ms = 800, 2500
         finish = ""
         check = "comparer le Bloc-notes à NOM-test-clavier-windows.txt"
-    return f"""// NeonRelay — TEST DE CLAVIER (sans clé) généré par : neonrelay.py test-clavier / make-key --amorce
+    return f"""// NeonRelay — TEST DE CLAVIER (sans clé) généré par : neonrelay.py test-keyboard / make-key --bootstrap
 // Disposition clavier visée ({SKETCH_OS[target][0]}) : {label}
 //
 // Tape la commande d'amorçage dans {where}, SANS l'exécuter et SANS la clé.
@@ -743,7 +744,7 @@ def write_keyboard_tests(base: str, boots: dict, clavier: str) -> None:
 
 def _check_keyboard(clavier: str) -> None:
     if clavier not in SYMBOLS:
-        raise SystemExit(f"--amorce : clavier {clavier} sans table de symboles "
+        raise SystemExit(f"--bootstrap : clavier {clavier} sans table de symboles "
                          f"(disponibles : {', '.join(sorted(SYMBOLS))}).")
 
 
@@ -831,7 +832,8 @@ MODE_STEALTH, MODE_FAST = 0, 1
 _META = struct.Struct(">Q8s32sB16s32s")    # taille, expéditeur, SHA-256, mode, id et clé du flux rapide
 FILE_NAME_MAX = FILE_PAYLOAD - _META.size                     # octets de nom (262)
 _FCTL = struct.Struct(">8sB8s")                               # id, code, émetteur
-FCTL_DONE, FCTL_MISSING, FCTL_BAD, FCTL_REFUSED, FCTL_CANCELLED = 0, 1, 2, 3, 4
+FCTL_DONE, FCTL_MISSING, FCTL_BAD, FCTL_REFUSED, FCTL_CANCELLED, FCTL_FAILED = 0, 1, 2, 3, 4, 5
+# FCTL_FAILED : flux rapide impossible ou coupé chez le destinataire (réseau, serveur) — rien d'altéré
 _FCTL_MAX_RANGES = (FILE_PAYLOAD - _FCTL.size - 1) // 8      # plages (début, nombre) sur 32 bits
 
 
@@ -1039,7 +1041,7 @@ class Inbox:
 #      ou 50 » dans neonrelay.conf), bruit compris : ~18 ou ~90 Ko/s. Un
 #      observateur voit que la session est à haut débit, pas quand ni si un
 #      fichier passe.
-#   4. RAPIDE (« $/sendfile --rapide ») : flux direct à pleine vitesse via
+#   4. RAPIDE (« $/sendfile --fast ») : flux direct à pleine vitesse via
 #      /bulk, chiffré de bout en bout avec une clé propre au transfert (donnée
 #      dans l'annonce, par le canal). Un observateur voit le transfert, sa
 #      taille et, en rapprochant les pics, qui le reçoit.
@@ -1130,7 +1132,7 @@ _WIN_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(10)),
 def safe_filename(name: str) -> str:
     """Nom de fichier sûr, venu d'un correspondant : dernier composant seulement,
     sans caractère de contrôle ni de mise en forme Unicode (U+202E inverserait
-    l'extension affichée : « photo‮gpj.exe »), ni nom réservé Windows."""
+    l'extension affichée : « photo<U+202E>gpj.exe », affiché « photoexe.jpg »), ni nom réservé Windows."""
     name = name.replace("\\", "/").rsplit("/", 1)[-1]
     name = "".join(c for c in name if unicodedata.category(c) not in ("Cc", "Cf", "Cs", "Co", "Zl", "Zp"))
     name = _NAME_BAD.sub("_", name).strip(" .")
@@ -1194,10 +1196,19 @@ def _move_unique(src: str, folder: str, name: str) -> str:
         path = os.path.join(folder, cand)
         try:
             if os.name == "nt":
-                os.rename(src, path)
+                os.rename(src, path)          # refuse d'écraser sous Windows
             else:
-                os.link(src, path)
-                os.unlink(src)
+                try:
+                    os.link(src, path)        # échoue si path existe : jamais d'écrasement
+                    os.unlink(src)
+                except FileExistsError:
+                    raise
+                except OSError:
+                    # Système de fichiers sans lien dur (FAT, exFAT, certains partages) :
+                    # rename, seulement si la place est libre.
+                    if os.path.lexists(path):
+                        raise FileExistsError(path)
+                    os.rename(src, path)
             _mark_internet(path)
             return path
         except FileExistsError:
@@ -1272,12 +1283,12 @@ ZIP_SPOOL = 64 * 1024 * 1024        # au-delà, le zip passe dans un fichier tem
 _ZIP_DATE = (1980, 1, 1, 0, 0, 0)   # date neutre : pas d'heure de modification dans le zip
 
 
-def zip_folder(folder: str, hidden: bool = False) -> tuple[FileSource, int, int, bool]:
+def zip_folder(folder: str) -> tuple[FileSource, int, bool]:
     """$/sendfile sur un dossier : le compresse en zip (en mémoire jusqu'à
     ZIP_SPOOL, puis fichier temporaire effacé à la fin). Renvoie (source, nb de
-    fichiers, nb de cachés ignorés, passé sur disque ?). Les liens symboliques
-    sont ignorés (rien hors du dossier) ; les fichiers et dossiers CACHÉS
-    (« .ssh », « .bash_history »…) aussi, sauf hidden=True ; chaque entrée porte
+    fichiers, passé sur disque ?). Le dossier part COMPLET, fichiers cachés
+    compris (.git…). Les liens symboliques sont ignorés : suivis, ils feraient
+    partir des fichiers d'AILLEURS (ex. un lien vers ~/.ssh). Chaque entrée porte
     une date et des droits neutres (une date de modification trahirait l'heure
     et le fuseau du poste). ValueError si trop gros ou illisible."""
     import shutil
@@ -1287,25 +1298,14 @@ def zip_folder(folder: str, hidden: bool = False) -> tuple[FileSource, int, int,
     folder = os.path.abspath(folder)
     base = os.path.basename(folder.rstrip("/\\")) or "dossier"
     spool = tempfile.SpooledTemporaryFile(max_size=ZIP_SPOOL)
-    count = read = skipped = 0
+    count = read = 0
     try:
         with zipfile.ZipFile(spool, "w", zipfile.ZIP_DEFLATED, compresslevel=6, allowZip64=True) as zf:
             for root, dirs, files in os.walk(folder, followlinks=False):
-                keep = []
-                for d in sorted(dirs):
-                    if os.path.islink(os.path.join(root, d)):
-                        continue
-                    if d.startswith(".") and not hidden:
-                        skipped += 1
-                        continue
-                    keep.append(d)
-                dirs[:] = keep
+                dirs[:] = sorted(d for d in dirs if not os.path.islink(os.path.join(root, d)))
                 for name in sorted(files):
                     path = os.path.join(root, name)
                     if os.path.islink(path) or not os.path.isfile(path):
-                        continue
-                    if name.startswith(".") and not hidden:
-                        skipped += 1
                         continue
                     count += 1
                     read += os.path.getsize(path)
@@ -1332,7 +1332,7 @@ def zip_folder(folder: str, hidden: bool = False) -> tuple[FileSource, int, int,
         spool.close()
         raise ValueError(f"dossier trop gros une fois compressé / folder too big once "
                          f"compressed ({format_size(FILE_MAX_BYTES)} max)")
-    return FileSource(base + ".zip", spool, size), count, skipped, bool(getattr(spool, "_rolled", False))
+    return FileSource(base + ".zip", spool, size), count, bool(getattr(spool, "_rolled", False))
 
 
 # -- Où va ce qu'on reçoit ----------------------------------------------------
@@ -1341,7 +1341,7 @@ class _Sink:
     """Destination d'un fichier reçu : RAM (petit, sans autosave) ou disque
     (nom.part dans « dossier », écrit au fil de l'eau, à n'importe quel endroit)."""
 
-    def __init__(self, name: str, size: int, cfg: dict) -> None:
+    def __init__(self, name: str, size: int, cfg: dict, reserved: int = 0) -> None:
         self.name = name
         self.size = size
         self.ram = None
@@ -1354,7 +1354,7 @@ class _Sink:
             return
         import shutil
         os.makedirs(self.folder, exist_ok=True)
-        if shutil.disk_usage(self.folder).free < size + 64 * 1024 * 1024:
+        if shutil.disk_usage(self.folder).free < size + reserved + 64 * 1024 * 1024:
             raise OSError(f"espace disque insuffisant dans {self.folder} / not enough disk space")
         fd, self.part = _open_unique(self.folder, name + ".part", read_too=True)
         self.fh = os.fdopen(fd, "w+b")
@@ -1488,6 +1488,8 @@ class FileSender:
     aussi (accusés de réception), mais leurs octets passent par /bulk."""
 
     MAX_JOBS = 4
+    MAX_RETRY = 50_000   # morceaux en attente de relance au plus (un membre malveillant
+                         # qui réclame tout en boucle ne fait pas exploser la mémoire)
     IDLE = 60.0          # s de silence des destinataires, file vide, avant de réannoncer
     MAX_ANNOUNCES = 2    # puis abandon (destinataire parti, ou ancien client)
 
@@ -1590,8 +1592,11 @@ class FileSender:
         if timeout:
             return (f"⚠️  {job.name} : confirmé par {ok}/{len(job.recipients)} seulement "
                     f"(parti, ou client trop ancien) / only confirmed by {ok}/{len(job.recipients)}")
-        return (f"✅ {job.name} : reçu et vérifié par {ok}/{len(job.recipients)} "
-                f"correspondant(s) / received and verified")
+        if ok == len(job.recipients):
+            return (f"✅ {job.name} : reçu et vérifié par {ok}/{len(job.recipients)} "
+                    f"correspondant(s) / received and verified")
+        return (f"⚠️  {job.name} : reçu et vérifié par {ok}/{len(job.recipients)} seulement / "
+                f"only {ok}/{len(job.recipients)} received it")
 
     def next_frame(self) -> bytes | None:
         """Trame de fichier à envoyer maintenant, ou None (fausse trame à la place)."""
@@ -1663,18 +1668,25 @@ class FileSender:
                     job.retry.appendleft(-1)
                     job.retry_set.add(-1)
                 body = detail[1:]
+                work = 0                 # travail borné par réclamation (CPU)
                 for k in range(min(len(body) // 8, _FCTL_MAX_RANGES)):
                     start, count = struct.unpack_from(">II", body, 8 * k)
                     for idx in range(start, min(start + count, job.total, job.cursor)):
+                        work += 1
+                        if len(job.retry_set) >= self.MAX_RETRY or work > self.MAX_RETRY:
+                            break        # le reste sera redemandé au prochain silence
                         if idx not in job.retry_set:
                             job.retry.append(idx)
                             job.retry_set.add(idx)
                 job.finished.pop(sender, None)
-            elif code in (FCTL_DONE, FCTL_BAD, FCTL_REFUSED):
+            elif code in (FCTL_DONE, FCTL_BAD, FCTL_REFUSED, FCTL_FAILED):
                 if sender not in job.finished:
                     job.finished[sender] = code
                     if code == FCTL_BAD:
                         msgs.append(f"⚠️  {job.name} : empreinte fausse chez un correspondant / bad checksum at a peer")
+                    elif code == FCTL_FAILED:
+                        msgs.append(f"⚠️  {job.name} : un correspondant n'a pas pu recevoir le flux rapide / "
+                                    f"a peer could not receive the fast stream")
                     elif code == FCTL_REFUSED:
                         msgs.append(f"⚠️  {job.name} : refusé par un correspondant (mémoire ou disque plein) / "
                                     f"refused by a peer (memory or disk full)")
@@ -1856,7 +1868,9 @@ class FileReceiver:
                 try:
                     if full:
                         raise OSError(f"{self.MAX_KEPT} fichiers déjà en mémoire, $/save ou $/files clear / memory full")
-                    f.sink = _Sink(name, size, self.config)
+                    reserved = sum(x.size - x.got * FILE_PAYLOAD for x in self._active.values()
+                                   if x.sink is not None and x.sink.on_disk and x.size)
+                    f.sink = _Sink(name, size, self.config, max(0, reserved))
                 except OSError as exc:
                     del self._active[file_id]
                     self._send_ctl(file_id, FCTL_REFUSED, (sender,))
@@ -1933,11 +1947,13 @@ class FileReceiver:
 
     def _receive_fast(self, f: _InFile, tid: bytes, bkey: bytes) -> None:
         """Mode rapide : lit /bulk, déchiffre, écrit, vérifie."""
+        from nacl.exceptions import CryptoError
         cipher = BulkCipher(bkey, tid)
         offset = i = 0
         ended = False
         shown = 0
         error = ""
+        altered = False
         try:
             conn = connect(self._key, timeout=120)
             try:
@@ -1965,7 +1981,10 @@ class FileReceiver:
                         self._say(f"⚡📥 {f.name} : {step * 25} %")
             finally:
                 conn.close()
-        except Exception as exc:          # réseau, déchiffrement (altération), disque
+        except CryptoError:
+            altered = True
+            error = "données altérées / tampered data"
+        except Exception as exc:          # réseau, serveur, disque
             error = str(exc) or exc.__class__.__name__
         with self._lock:
             if self._active.get(f.id) is not f:
@@ -1973,7 +1992,7 @@ class FileReceiver:
             if not ended or offset != f.size:
                 self._active.pop(f.id, None)
                 f.sink.abort()
-                self._send_ctl(f.id, FCTL_BAD, (f.sender,))
+                self._send_ctl(f.id, FCTL_BAD if altered else FCTL_FAILED, (f.sender,))
                 msg = (f"❌ {f.name} : flux rapide interrompu / fast stream interrupted "
                        f"({format_size(offset)}/{format_size(f.size)}{', ' + error if error else ''})")
             else:
@@ -2226,6 +2245,8 @@ def connect(key: Key, timeout: float = 15) -> http.client.HTTPSConnection:
 def _http_error(status: int) -> str:
     return {
         401: "boîte inconnue ou mot de passe refusé (clé périmée ?)",
+        404: "le serveur ne connaît pas cette fonction (pas encore mis à jour ?) / "
+             "the server does not know this feature (not updated yet?)",
         410: "boîte expirée",
         429: "trop de messages, réessaie dans un instant",
     }.get(status, f"erreur HTTP {status}")
@@ -2261,6 +2282,10 @@ def _channel_down(key: Key, sid: str, on_frame, on_ready, rate: int = 1) -> None
     try:
         conn.request("GET", f"/channel/{key.token}", headers=_channel_headers(key, sid, rate))
         resp = conn.getresponse()
+        if resp.status == 429 and rate > 1:
+            raise RuntimeError(f"débit de session {rate} refusé : la boîte a déjà trop de débit (ou trop de "
+                               f"sessions) ; baisse « debit » dans neonrelay.conf / session rate {rate} refused: "
+                               f"the box already has too much rate; lower « debit »")
         if resp.status != 200:
             raise RuntimeError(_http_error(resp.status))
         # Le serveur écrit toutes les TICK secondes : un long silence = lien mort.
@@ -2402,6 +2427,18 @@ def _channel_up(key: Key, sid: str, outbox: Outbox, stop: threading.Event) -> No
 # ---------------------------------------------------------------------------
 
 
+_CTRL_KEEP = {"\n", "\t"}
+
+
+def safe_text(text: str) -> str:
+    """Texte venu d'un correspondant, avant affichage : sans séquence d'échappement
+    du terminal (ESC[…, effacement d'écran, titre de fenêtre, faux prompt…), sans
+    caractère de contrôle (C0, C1, DEL) ni de mise en forme Unicode invisible
+    (inversion bidi U+202E…). Un membre de la boîte ne peut pas maquiller l'écran."""
+    return "".join(c if c in _CTRL_KEEP or unicodedata.category(c) not in ("Cc", "Cf", "Cs", "Co")
+                   else "\ufffd" for c in text)
+
+
 def _say(text: str) -> None:
     sys.stdout.write("\r" + text + "\n→ ")
     sys.stdout.flush()
@@ -2431,12 +2468,11 @@ OPTIONS_TEXT = """\
                             la même commande remet à zéro / dead man: destroyed unless reset in time;
                             the same command resets it
    $/deadman -c <mdp>       annuler l'homme mort / cancel the dead man
-   $/sendfile <chemin>      envoyer un fichier ou un dossier (en .zip, sans les fichiers cachés)
-                            aux présents, FURTIVEMENT : au débit de session, invisible sur le réseau
-                            send a file or a folder (zipped, hidden files skipped), STEALTHILY
-   $/sendfile --rapide <c>  à PLEINE VITESSE, mais VISIBLE : un observateur voit le transfert et sa taille
+   $/sendfile <chemin>      envoyer un fichier ou un dossier (en .zip, complet) aux présents,
+                            FURTIVEMENT : au débit de session, invisible sur le réseau
+                            send a file or a folder (zipped, complete), STEALTHILY
+   $/sendfile --fast <c.>   à PLEINE VITESSE, mais VISIBLE : un observateur voit le transfert et sa taille
                             at FULL SPEED, but VISIBLE: an observer sees the transfer and its size
-   $/sendfile --tout <dos.> dossier AVEC ses fichiers cachés (.ssh…) / folder WITH hidden files
    $/sendfile cancel        annuler les envois furtifs / cancel stealth sending
    $/files                  fichiers reçus, en cours, en attente / received, in progress, queued
    $/save <n> [chemin]      enregistrer le fichier reçu n (jamais d'écrasement) / save received file n
@@ -2452,7 +2488,21 @@ OPTIONS_TEXT = """\
    $/zeroize!               idem, sans confirmation / same, no confirmation
    $/exit                   fermer le canal et la console / close the channel and the console
    $/options                ce menu / this menu
-   $$/…                     envoyer un message qui commence par « $/ » / send a message starting with « $/ »"""
+   $$/…                     envoyer un message qui commence par « $/ » / send a message starting with « $/ »
+
+   Options de commande / Command options :
+   --fast                   ($/sendfile) pleine vitesse, VISIBLE ; avant ou après le chemin
+                            full speed, VISIBLE; before or after the path
+
+   Au lancement (terminal) / At launch (terminal) :
+   neonrelay --rate 1|10|50 débit de CETTE session : 1 furtif (défaut), 10 / 50 discret ; remplace
+                            « debit » de neonrelay.conf le temps de la session. Le débit est visible du
+                            serveur et du réseau : un réglage permanent rend ta session reconnaissable
+                            this session's rate: 1 stealth (default), 10 / 50 discreet; overrides
+                            « debit » for this session. Visible to the server and the network
+   neonrelay config         fichier de réglages (autosave, dossier, debit) / settings file
+   neonrelay uninstall      désinstaller (--all : réglages aussi ; -y / --yes : sans confirmation)
+                            uninstall (--all: settings too; -y / --yes: no confirmation)"""
 
 
 def delete_box(key: Key, timeout: float = 8) -> str:
@@ -2565,7 +2615,7 @@ def _close_console_window() -> None:
         pass
 
 
-def run_channel(key: Key, pin: str = "", e2e: bytes | None = None) -> int:
+def run_channel(key: Key, pin: str = "", e2e: bytes | None = None, rate: int | None = None) -> int:
     """Ouvre le canal bruité. e2e : clé déjà dérivée (scripts bash, PIN compris) ;
     sinon elle est dérivée ici de la passphrase et du PIN."""
     with_pin = bool(pin) or e2e is not None
@@ -2584,11 +2634,12 @@ def run_channel(key: Key, pin: str = "", e2e: bytes | None = None) -> int:
     print("   Commandes / Commands : $/options\n")
 
     config = load_config()
-    rate = config["debit"]
+    rate_from = "--rate" if rate else "neonrelay.conf"
+    rate = rate or config["debit"]
     if rate != 1:
         up = rate * (1 + FRAME_BYTES) / TICK / 1024
-        print(f"   Débit de session / Session rate : {rate} ({rate_label(rate)}) — ~{up:.0f} Kio/s montants, "
-              f"~{2 * up:.0f} Kio/s descendants, en permanence / continuously.\n")
+        print(f"   Débit de session / Session rate : {rate} ({rate_label(rate)}, {rate_from}) — ~{up:.0f} Kio/s "
+              f"montants, ~{2 * up:.0f} Kio/s descendants, en permanence / continuously.\n")
     sid = secrets.token_hex(16)
     inbox = Inbox()
     outbox = Outbox(codec, inbox.address, rate)
@@ -2612,9 +2663,9 @@ def run_channel(key: Key, pin: str = "", e2e: bytes | None = None) -> int:
                 _say("🟢 un correspondant est en ligne (même clé, même PIN)")
         got = inbox.accept(opened)
         if got and got[0] == "msg":
-            _say(f"← {got[1]}")
+            _say(f"← {safe_text(got[1])}")
         elif got and got[0] == "box":
-            _say(f"📦 ← {got[1]}   (laissé sur le serveur / left on the server)")
+            _say(f"📦 ← {safe_text(got[1])}   (laissé sur le serveur / left on the server)")
         elif got and got[0] == "file":
             ctl = files_in.on_frame(*got[1])
             if ctl:
@@ -2835,11 +2886,11 @@ def run_channel(key: Key, pin: str = "", e2e: bytes | None = None) -> int:
 
     def sendfile(arg: str) -> None:
         words = arg.split(" ")
-        fast = hidden = False
-        while words and words[0].lower() in ("--rapide", "--fast", "--tout", "--all", ""):
-            w = words.pop(0).lower()
-            fast |= w in ("--rapide", "--fast")
-            hidden |= w in ("--tout", "--all")
+        fast = False
+        while words and words[0].lower() in ("--fast", ""):      # option avant ou après le chemin
+            fast |= words.pop(0).lower() == "--fast"
+        while words and words[-1].lower() in ("--fast", ""):
+            fast |= words.pop().lower() == "--fast"
         arg = " ".join(words).strip()
         if arg.lower() == "cancel":
             n = files_out.cancel()
@@ -2847,7 +2898,7 @@ def run_channel(key: Key, pin: str = "", e2e: bytes | None = None) -> int:
             return
         path = os.path.expanduser(arg.strip('"').strip("'"))
         if not path:
-            print("   Usage : $/sendfile [--rapide] [--tout] <chemin / path>  ·  $/sendfile cancel")
+            print("   Usage : $/sendfile [--fast] <chemin / path>  ·  $/sendfile cancel")
             return
         recipients = inbox.recipients()
         if not recipients:
@@ -2867,10 +2918,8 @@ def run_channel(key: Key, pin: str = "", e2e: bytes | None = None) -> int:
         try:
             if os.path.isdir(path):
                 print("   🗜️  dossier : compression… / folder: compressing…", flush=True)
-                source, count, skipped, spilled = zip_folder(path, hidden)
+                source, count, spilled = zip_folder(path)
                 print(f"   {count} fichier(s) → {source.name} ({format_size(source.size)})"
-                      + (f" ; {skipped} caché(s) ignoré(s) (.ssh…), $/sendfile --tout pour les inclure / "
-                         f"{skipped} hidden skipped" if skipped else "")
                       + ("\n   (zip gros : fichier temporaire, effacé à la fin / big zip: temp file, "
                          "deleted afterwards)" if spilled else ""))
             elif os.path.isfile(path):
@@ -2899,7 +2948,7 @@ def run_channel(key: Key, pin: str = "", e2e: bytes | None = None) -> int:
               + "\n      Les messages tapés passent devant / typed messages go first.")
         if eta_s > 3600:
             print("   💡 Plus vite / Faster : « debit = 10 ou 50 » dans neonrelay.conf (discret, les deux côtés),\n"
-                  "      ou $/sendfile --rapide (visible). Les deux correspondants doivent rester connectés.")
+                  "      ou $/sendfile --fast (visible). Les deux correspondants doivent rester connectés.")
 
     def show_files() -> None:
         active, kept = files_in.status()
@@ -2919,7 +2968,7 @@ def run_channel(key: Key, pin: str = "", e2e: bytes | None = None) -> int:
             print(f"   📤 {n} ({format_size(size)}) : {state}")
         cfg = files_in.config
         print(f"   Enregistrement / Saving : {'automatique' if cfg['autosave'] else '$/save'} → {cfg['dossier']}\n"
-              f"   Débit / Rate : {rate} ({rate_label(rate)})\n"
+              f"   Débit / Rate : {rate} ({rate_label(rate)}, {rate_from})\n"
               f"   Config : {config_path()}")
 
     def command(line: str) -> bool:
@@ -3028,7 +3077,7 @@ def run_channel(key: Key, pin: str = "", e2e: bytes | None = None) -> int:
             print(f"   État / Status : {len(inbox.recipients())} en ligne / online · "
                   f"{waiting} en attente ici / waiting here · {mode} · "
                   f"fichiers / files : {'autosave' if files_in.config['autosave'] else '$/save'} · "
-                  f"débit / rate {rate} ({rate_label(rate)})")
+                  f"débit / rate {rate} ({rate_label(rate)}, {rate_from})")
         else:
             print(f"⚠️  commande inconnue / unknown command : {CMD_PREFIX}{name} — voir / see $/options")
         return False
@@ -3121,13 +3170,13 @@ def _ask_key() -> Key:
 # ---------------------------------------------------------------------------
 
 
-def cmd_run(_args) -> int:
+def cmd_run(args) -> int:
     if sys.stdin.isatty():
         print("🔒 NeonRelay — ouverture du canal chiffré.")
         print("   La clé est saisie par le Digispark : rien ne s'affiche, c'est normal.")
         print("   Ensuite, tape ton PIN s'il est demandé.\n")
     key = _ask_key()
-    return run_channel(key, _ask_pin())
+    return run_channel(key, _ask_pin(), rate=getattr(args, "rate", None))
 
 
 def cmd_make_pin(_args) -> int:
@@ -3190,14 +3239,14 @@ def cmd_make(args) -> int:
         print("✅ Serveur joint, certificat et identifiants vérifiés.", file=sys.stderr)
 
     boots = {}
-    if args.amorce:
-        _check_keyboard(args.clavier)
-        boots = bootstraps(args.amorce)
+    if args.bootstrap:
+        _check_keyboard(args.keyboard)
+        boots = bootstraps(args.bootstrap)
         for target, (_, sha) in boots.items():
             rel = INSTALLERS[target][0]
             if not args.offline:
                 # La source publiée doit servir exactement l'installeur local.
-                src = args.amorce.rstrip("/") + "/" + rel
+                src = args.bootstrap.rstrip("/") + "/" + rel
                 with urllib.request.urlopen(src, timeout=15) as resp:
                     if hashlib.sha256(resp.read()).hexdigest() != sha:
                         raise SystemExit(f"❌ {src} diffère de client/{rel} : republier client/.")
@@ -3217,20 +3266,20 @@ def cmd_make(args) -> int:
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 boot = boots[target][0] if boots else None
-                fh.write(digispark_sketch(text, args.clavier, args.delai_python, target, boot))
+                fh.write(digispark_sketch(text, args.keyboard, args.python_delay, target, boot))
             print(f"Firmware  : {path} ({SKETCH_OS[target][0]}, {SKETCH_OS[target][1]} ; "
-                  f"clavier {args.clavier} — {KEYBOARDS[args.clavier][0]})", file=sys.stderr)
+                  f"clavier {args.keyboard} — {KEYBOARDS[args.keyboard][0]})", file=sys.stderr)
         if boots:
-            write_keyboard_tests(base, boots, args.clavier)
+            write_keyboard_tests(base, boots, args.keyboard)
     print(text)
     return 0
 
 
 def cmd_test_keyboard(args) -> int:
     """Firmwares de test du clavier seuls : ni clé, ni serveur, ni identifiants."""
-    _check_keyboard(args.clavier)
+    _check_keyboard(args.keyboard)
     base = args.ino[:-4] if args.ino.lower().endswith(".ino") else args.ino
-    write_keyboard_tests(base, bootstraps(args.amorce), args.clavier)
+    write_keyboard_tests(base, bootstraps(args.bootstrap), args.keyboard)
     return 0
 
 
@@ -3264,7 +3313,7 @@ _LAUNCHER_MARKER = "# NeonRelay launcher"
 def cmd_uninstall(args) -> int:
     """Désinstalle le client installé : le dossier NeonRelay et la commande
     « neonrelay » (Linux : ~/.local/bin/neonrelay ; Windows : retiré du PATH
-    utilisateur). --tout : aussi le fichier de config. Les fichiers REÇUS ne
+    utilisateur). --all : aussi le fichier de config. Les fichiers REÇUS ne
     sont jamais supprimés. Refuse si ce client ne tourne pas depuis une
     installation (dépôt de développement, copie ailleurs)."""
     dest = install_dir()
@@ -3280,11 +3329,11 @@ def cmd_uninstall(args) -> int:
     print(f"   - {dest}")
     print(f"   - {launcher}" if os.name != "nt" else
           f"   - {os.path.join(dest, 'bin')} (retiré du PATH / removed from PATH)")
-    if args.tout:
+    if args.all:
         print(f"   - {cfg_dir} (config)")
     print(f"   Conservés / Kept : fichiers reçus / received files ({received})"
-          + ("" if args.tout else f", config ({cfg_dir}) — --tout pour l'effacer aussi / to delete it too"))
-    if not args.oui:
+          + ("" if args.all else f", config ({cfg_dir}) — --all pour l'effacer aussi / to delete it too"))
+    if not args.yes:
         try:
             if input("   Entrée pour confirmer, autre chose pour annuler / "
                      "Enter to confirm, anything else to cancel : ") != "":
@@ -3294,7 +3343,7 @@ def cmd_uninstall(args) -> int:
             print("   Annulé / Cancelled.")
             return 1
     import shutil
-    if args.tout and os.path.isdir(cfg_dir):
+    if args.all and os.path.isdir(cfg_dir):
         shutil.rmtree(cfg_dir, ignore_errors=True)
     if os.name == "nt":
         import subprocess
@@ -3343,6 +3392,9 @@ def cmd_keyboards(_args) -> int:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="neonrelay", description="Client NeonRelay (canal chiffré).")
+    parser.add_argument("--rate", type=int, choices=RATES, metavar="{1,10,50}",
+                        help="débit de cette session : 1 furtif (défaut), 10 ou 50 discret ; remplace « debit » "
+                             "de neonrelay.conf le temps de la session (visible du serveur et du réseau)")
     sub = parser.add_subparsers(dest="cmd")
     sub.add_parser("check-key", help="décode une clé et affiche son contenu public")
     mk = sub.add_parser("make-key", help="(opérateur) fabrique une clé à flasher")
@@ -3350,31 +3402,31 @@ def main(argv=None) -> int:
     mk.add_argument("--cert", required=True, help="cert.pem du serveur (pour l'empreinte)")
     mk.add_argument("--creds", help="fichier last-token.env (sinon demandé)")
     mk.add_argument("--offline", action="store_true", help="ne pas tester contre le serveur")
-    mk.add_argument("--clavier", choices=sorted(KEYBOARDS), default="us",
-                    help="disposition clavier du poste client (défaut : us ; voir « claviers »)")
+    mk.add_argument("--keyboard", choices=sorted(KEYBOARDS), default="us",
+                    help="disposition clavier du poste client (défaut : us ; voir « keyboards »)")
     mk.add_argument("--ino", metavar="NOM",
                     help="écrire aussi les firmwares Digispark : NOM-windows.ino et NOM-linux.ino")
-    mk.add_argument("--delai-python", type=int, default=4000, metavar="MS",
+    mk.add_argument("--python-delay", type=int, default=4000, metavar="MS",
                     help="attente entre le lancement et la frappe de la clé (défaut : 4000)")
-    mk.add_argument("--amorce", metavar="URL",
+    mk.add_argument("--bootstrap", metavar="URL",
                     help="URL du dossier client/ publié : le Digispark installe le client s'il "
                          "est absent (install.ps1 / install.sh vérifié par son SHA-256)")
-    tk = sub.add_parser("test-clavier",
+    tk = sub.add_parser("test-keyboard",
                         help="(opérateur) firmwares de test du clavier pour l'amorçage, SANS clé")
-    tk.add_argument("--clavier", choices=sorted(SYMBOLS), required=True)
-    tk.add_argument("--amorce", metavar="URL", required=True, help="même URL que pour make-key")
+    tk.add_argument("--keyboard", choices=sorted(SYMBOLS), required=True)
+    tk.add_argument("--bootstrap", metavar="URL", required=True, help="même URL que pour make-key")
     tk.add_argument("--ino", metavar="NOM", default="cle",
                     help="NOM-test-clavier-windows.ino / -linux.ino (défaut : cle)")
-    sub.add_parser("claviers", help="liste les dispositions de clavier prises en charge")
+    sub.add_parser("keyboards", help="liste les dispositions de clavier prises en charge")
     sub.add_parser("make-pin", help="(opérateur) tire un PIN de 12 caractères à imprimer")
     sub.add_parser("config", help="fichier de config (fichiers reçus : autosave, dossier, debit)")
     un = sub.add_parser("uninstall", help="désinstalle le client (garde les fichiers reçus)")
-    un.add_argument("--tout", "--all", action="store_true", help="efface aussi le fichier de config")
-    un.add_argument("-y", "--oui", "--yes", action="store_true", help="sans confirmation")
+    un.add_argument("--all", action="store_true", help="efface aussi le fichier de config")
+    un.add_argument("-y", "--yes", action="store_true", help="sans confirmation")
     args = parser.parse_args(argv)
 
-    handler = {"check-key": cmd_check, "make-key": cmd_make, "claviers": cmd_keyboards,
-               "make-pin": cmd_make_pin, "test-clavier": cmd_test_keyboard,
+    handler = {"check-key": cmd_check, "make-key": cmd_make, "keyboards": cmd_keyboards,
+               "make-pin": cmd_make_pin, "test-keyboard": cmd_test_keyboard,
                "config": cmd_config, "uninstall": cmd_uninstall}.get(args.cmd, cmd_run)
     try:
         return handler(args)

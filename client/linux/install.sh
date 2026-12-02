@@ -69,7 +69,7 @@ CFFI_SHA_aarch64='507a24c282e0f42f8ed737cf048572cbf580468da5555764a8331735e9c736
 # PyNaCl est livré précompilé (testé : SecretBox + Argon2id fonctionnent sans).
 
 # Le client lui-même. Empreintes mises à jour par client/epingler.sh.
-NEONRELAY_PY_SHA='0d07c62c52b14ac3371543b5fb0786b59493cdbb518e03dcdc2b57d798f56209'
+NEONRELAY_PY_SHA='1c247cc2efdea1a8e3387dd305cfcf816439e2b10d2145357cf6d6f40b52e46f'
 OPENSSL_CNF_SHA='5596a78c6bf8ef189355a832dea9208e157277efceeedf4629d7d74731df88d0'
 
 # --- Chemins ---------------------------------------------------------------------

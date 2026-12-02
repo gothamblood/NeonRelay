@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # NeonRelay — (opérateur) épingle neonrelay.py et openssl-tls.cnf dans les deux
-# installeurs, puis affiche leurs empreintes, celles que make-key --amorce grave
+# installeurs, puis affiche leurs empreintes, celles que make-key --bootstrap grave
 # dans la clé :
 #   windows/install.ps1 (lignes « Name = '…'; Sha256 = '…' »)
 #   linux/install.sh    (NEONRELAY_PY_SHA / OPENSSL_CNF_SHA)

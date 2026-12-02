@@ -21,7 +21,7 @@
    7 secondes sans toucher le clavier = canal ouvert **sans PIN**.
 4. Taper un message puis Entrée pour l'envoyer ; `Ctrl+C` pour quitter.
 
-Désinstaller : `neonrelay uninstall` (confirmation ; `--tout` efface aussi la config ; les fichiers reçus sont
+Désinstaller : `neonrelay uninstall` (confirmation ; `--all` efface aussi la config ; les fichiers reçus sont
 toujours gardés). Équivalent sans le client : `bash client/linux/uninstall.sh`.
 
 ## Ce que fait `install.sh`
@@ -60,6 +60,6 @@ Digispark d'un poste Linux. Séquence : `Ctrl+Alt+T` (ouvre un terminal) →
   (XFCE) ; ailleurs, l'associer au terminal dans les raccourcis du bureau.
 - `~/.local/bin` doit être dans le `PATH` (Debian, Ubuntu, Kali : automatique
   après une nouvelle ouverture de session, via `~/.profile`).
-- `--clavier` : la disposition réglée sous Linux (mêmes valeurs que Windows).
+- `--keyboard` : la disposition réglée sous Linux (mêmes valeurs que Windows).
 - Délais à ajuster au besoin : 1,5 s pour l'ouverture du terminal,
-  `--delai-python` (défaut 4000 ms) pour le démarrage du client.
+  `--python-delay` (défaut 4000 ms) pour le démarrage du client.

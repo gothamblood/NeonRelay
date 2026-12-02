@@ -115,6 +115,8 @@ async def bulk_down(token_id: str, tid: str, request: Request):
                 if await request.is_disconnected():
                     return
                 await asyncio.sleep(0.5)
+            if not t.sender and not t.started:
+                return                    # personne n'est venu : on libère tout de suite
             while True:
                 try:
                     chunk = await asyncio.wait_for(queue.get(), settings.BULK_IDLE)
@@ -162,7 +164,21 @@ async def bulk_up(token_id: str, tid: str, request: Request):
             reason = "no-receiver"
             return Response(status_code=status.HTTP_408_REQUEST_TIMEOUT, headers={"Connection": "close"})
         t.started = True
-        async for chunk in request.stream():
+        stream = request.stream().__aiter__()
+        while True:
+            try:
+                # Un expéditeur muet ne garde pas sa place indéfiniment.
+                chunk = await asyncio.wait_for(stream.__anext__(), settings.BULK_IDLE)
+            except StopAsyncIteration:
+                break
+            except asyncio.TimeoutError:
+                reason = "idle"
+                for q in list(t.queues):
+                    try:
+                        q.put_nowait(_END)
+                    except asyncio.QueueFull:
+                        pass
+                return Response(status_code=status.HTTP_408_REQUEST_TIMEOUT, headers={"Connection": "close"})
             if not chunk:
                 continue
             if token.is_expired() or not _alive(t):

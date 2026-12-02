@@ -71,6 +71,11 @@ class Settings:
     # Les clients sans l'en-tête restent à 1. Bande passante descendante à 50 :
     # 2 x 50 x 512 / 0,2 s = 250 Kio/s par client.
     CHANNEL_RATES: tuple = tuple(int(x) for x in os.getenv("NEONRELAY_CHANNEL_RATES", "1,10,50").split(","))
+    # Somme des débits des sessions d'une boîte (émetteurs d'un côté, auditeurs
+    # de l'autre) : au-delà, 429. 160 = par ex. 3 sessions à 50 + quelques-unes à
+    # 1 ou 10. Sans ce plafond, 8 sessions à 50 = 400 fois la charge d'une session
+    # au débit 1 (≈ 2 Mio/s descendants pour une seule boîte).
+    CHANNEL_MAX_BOX_RATE: int = int(os.getenv("NEONRELAY_CHANNEL_MAX_BOX_RATE", 160))
 
     # Flux rapide (/bulk, « $/sendfile --rapide ») : octets passés en mémoire
     # de l'expéditeur aux destinataires, sans stockage. Plafonds de transferts
@@ -80,7 +85,7 @@ class Settings:
     BULK_MAX_TOTAL: int = int(os.getenv("NEONRELAY_BULK_MAX_TOTAL", 16))
     BULK_WAIT: float = float(os.getenv("NEONRELAY_BULK_WAIT", 30))
     BULK_IDLE: float = float(os.getenv("NEONRELAY_BULK_IDLE", 60))
-    BULK_QUEUE_CHUNKS: int = int(os.getenv("NEONRELAY_BULK_QUEUE_CHUNKS", 64))
+    BULK_QUEUE_CHUNKS: int = int(os.getenv("NEONRELAY_BULK_QUEUE_CHUNKS", 16))
     # Plafonds par boîte : flux descendants (auditeurs) et montants (émetteurs)
     # simultanés. Au-delà : 429 et connexion fermée. Une boîte sert à quelques
     # correspondants ; sans plafond, un seul mot de passe de boîte suffirait à

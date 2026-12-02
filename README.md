@@ -195,13 +195,13 @@ changes; the server only learns that a message is waiting, never its content.
 See [client/README.md](client/README.md#commandes-de-la-console--console-commands).
 
 **File transfer (`$/sendfile`) — three stealth levels.** Files (up to 4 GiB) or
-folders (zipped first; hidden files such as `.ssh` skipped unless `--tout`):
+folders (zipped first, complete — hidden files included; symbolic links skipped):
 
 | Level | How | Speed | What a network observer learns |
 |---|---|---|---|
 | 1. Stealth (default) | Chunks take the place of fake frames in the noisy channel (format v4, marked *inside* the ciphertext) | ~1.8 KB/s | Nothing: flat traffic whether a file moves or not |
-| 2. Discreet | Same, with a higher **session rate** (`debit = 10` or `50` in the client config): the noise rises with it | ~18 / ~90 KB/s | That this session is high-rate, from its start — not when, or whether, a file moves |
-| 4. Fast (`$/sendfile --rapide`) | Direct stream through `/bulk`, end-to-end encrypted with a per-transfer key sent over the channel | Server bandwidth | That a transfer happens, its size, its time, and — matching the two spikes — who receives it |
+| 2. Discreet | Same, with a higher **session rate** (`debit = 10` or `50` in the client config, or `neonrelay --rate 10` for one session): the noise rises with it | ~18 / ~90 KB/s | That this session is high-rate, from its start — not when, or whether, a file moves |
+| 4. Fast (`$/sendfile --fast`) | Direct stream through `/bulk`, end-to-end encrypted with a per-transfer key sent over the channel | Server bandwidth | That a transfer happens, its size, its time, and — matching the two spikes — who receives it |
 
 Session rate: the client sends `rate` frames per tick (header `X-NeonRelay-Rate`)
 and the server returns `2 × rate`. A listener of rate *r* only gets the first *r*
@@ -216,6 +216,12 @@ a locally measured silence (no timestamps on the wire); every file is checked
 against the size and SHA-256 announced in the encrypted header. Received files
 up to 8 MiB stay in RAM until `$/save` (unless `autosave = true`); bigger ones
 are written as `name.part`, renamed once verified, never overwriting.
+
+**What leaks, plainly.** The session rate is a fingerprint: the server reads the rate header and the
+network sees the volume, so a member who alone keeps `debit = 50` in their config is recognisable from
+one session to the next. Fast mode reveals the transfer, its size, its time and, matching the two
+spikes, the receiver. And until forward secrecy lands, everything (fast-mode keys included) hangs on
+the fixed box key: traffic recorded today can be decrypted if that key is obtained later.
 
 ### Token TTL (expiry)
 

@@ -44,7 +44,7 @@ Depuis Linux (Python avec OpenSSL ≥ 3.5 et PyNaCl) :
 ```bash
 python3 neonrelay.py make-key --base https://179.197.84.173:8000 \
   --cert /chemin/cert.pem --creds /chemin/last-token.env \
-  --clavier ca-fr --ino cle
+  --keyboard ca-fr --ino cle
 ```
 
 - Demande la passphrase E2E (vide = aléatoire, recommandé).
@@ -64,11 +64,11 @@ python3 neonrelay.py make-key --base https://179.197.84.173:8000 \
 à imprimer pour le colis PIN. **Même PIN pour tout le canal**, envoyé dans un
 colis séparé de la clé. Ne pas le conserver (ni fichier, ni historique).
 
-### Disposition du clavier (`--clavier`)
+### Disposition du clavier (`--keyboard`)
 
 Le Digispark envoie des **positions de touches**, pas des caractères : c'est la
 disposition réglée dans Windows qui décide de ce qui est tapé. La clé est la
-même pour tous ; seul le firmware change. `python3 neonrelay.py claviers`
+même pour tous ; seul le firmware change. `python3 neonrelay.py keyboards`
 affiche la liste :
 
 | Option | Disposition Windows |
@@ -86,7 +86,7 @@ Trouver la disposition du poste : Paramètres → Heure et langue → Langue et
 région, ou `Get-WinUserLanguageList` dans PowerShell. Le Verrouillage
 majuscules n'a pas d'effet (la clé ignore la casse).
 
-`--delai-python MS` (défaut 4000) : attente entre le lancement et la frappe de
+`--python-delay MS` (défaut 4000) : attente entre le lancement et la frappe de
 la clé, à augmenter sur un poste lent.
 
 ## Sécurité
