@@ -115,6 +115,10 @@ the two stack cleanly.
 | `NEONRELAY_ADMIN_PASSWORD` | *(random)* | Default admin password (first boot) |
 | `NEONRELAY_ADMIN_CREDS_FILE` | `<project>/admin-credentials.txt` | Where first-boot admin creds are written |
 | `NEONRELAY_ENABLE_DOCS` | `false` | Expose `/docs`, `/redoc`, `/openapi.json` (dev only) |
+| `NEONRELAY_CHANNEL_RATES` | `1,10,50` | Session rates a client may request on `/channel` (`X-NeonRelay-Rate`) |
+| `NEONRELAY_BULK_MAX_PER_BOX` · `NEONRELAY_BULK_MAX_TOTAL` | `2` · `16` | Simultaneous fast transfers (`/bulk`) per box · in total |
+| `NEONRELAY_BULK_WAIT` · `NEONRELAY_BULK_IDLE` | `30` · `60` | Seconds to wait for receivers · tolerated silence |
+| `NEONRELAY_BULK_QUEUE_CHUNKS` | `64` | Buffer per receiver (chunks of ~64 KiB) |
 
 ## Logging (always anonymised)
 
@@ -190,14 +194,28 @@ frame carries one control byte (relay / hold / cancel), so the wire size never
 changes; the server only learns that a message is waiting, never its content.
 See [client/README.md](client/README.md#commandes-de-la-console--console-commands).
 
-**Noisy channel — file transfer (`$/sendfile`).** Files — or folders, zipped in memory first — (1 MiB max) travel as
-ordinary 512-byte frames (format v3, marked *inside* the ciphertext) that take
-the place of the fake frames: same size, same rhythm, no server change. About
-1.8 KB/s (~10 min per MiB). Missing chunks are re-requested after a silence
-measured locally (no timestamps on the wire); the result is checked against the
-size and SHA-256 announced in the encrypted header. Received files stay in RAM
-until `$/save`, or are written at once with `autosave = true` in the client
-config file (`neonrelay config`).
+**File transfer (`$/sendfile`) — three stealth levels.** Files (up to 4 GiB) or
+folders (zipped first; hidden files such as `.ssh` skipped unless `--tout`):
+
+| Level | How | Speed | What a network observer learns |
+|---|---|---|---|
+| 1. Stealth (default) | Chunks take the place of fake frames in the noisy channel (format v4, marked *inside* the ciphertext) | ~1.8 KB/s | Nothing: flat traffic whether a file moves or not |
+| 2. Discreet | Same, with a higher **session rate** (`debit = 10` or `50` in the client config): the noise rises with it | ~18 / ~90 KB/s | That this session is high-rate, from its start — not when, or whether, a file moves |
+| 4. Fast (`$/sendfile --rapide`) | Direct stream through `/bulk`, end-to-end encrypted with a per-transfer key sent over the channel | Server bandwidth | That a transfer happens, its size, its time, and — matching the two spikes — who receives it |
+
+Session rate: the client sends `rate` frames per tick (header `X-NeonRelay-Rate`)
+and the server returns `2 × rate`. A listener of rate *r* only gets the first *r*
+positions of each sender's tick (senders put real frames first): a fast session
+never floods a slow one, and the rule never looks at content. Fake frames
+announce their sender's rate so files are paced to the slowest recipient.
+
+`/bulk/{token}/{id}`: the sender POSTs (chunked), receivers GET; bytes pass
+through RAM (bounded buffer, slowest receiver sets the pace), nothing is stored,
+the log line holds the box id only. Missing stealth chunks are re-requested after
+a locally measured silence (no timestamps on the wire); every file is checked
+against the size and SHA-256 announced in the encrypted header. Received files
+up to 8 MiB stay in RAM until `$/save` (unless `autosave = true`); bigger ones
+are written as `name.part`, renamed once verified, never overwriting.
 
 ### Token TTL (expiry)
 

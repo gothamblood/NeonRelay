@@ -73,7 +73,7 @@ $Wheels = @(
 
 # Le client lui-même. Empreintes mises à jour par client/epingler.sh.
 $ClientFiles = @(
-  @{ Name = 'neonrelay.py'; Sha256 = '6faed73e32766d94580c136a9ba6a834b91a3db32d63070262dc255d0b316442' },
+  @{ Name = 'neonrelay.py'; Sha256 = '0a6832e3df2a0755f37c501c771360d350737a172b137bfe386e5919c24ec45e' },
   @{ Name = 'openssl-tls.cnf'; Sha256 = '5596a78c6bf8ef189355a832dea9208e157277efceeedf4629d7d74731df88d0' }
 )
 

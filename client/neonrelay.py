@@ -772,16 +772,26 @@ def _check_keyboard(clavier: str) -> None:
 # portent SON adresse du moment (une trame d'une session passée est refusée) et
 # jamais deux fois le même id (rejeu dans la session, mémoire en RAM seulement).
 #
-# Fichiers ($/sendfile) : trames de VERSION 3, même taille, même chiffrement,
+# Fichiers ($/sendfile) : trames de VERSION 4, même taille, même chiffrement,
 # même rythme (elles prennent la place des fausses trames : rien ne change sur
-# le fil, le serveur n'y voit rien). Un ancien client les rejette en silence.
-# Drapeaux v3 (un seul à la fois) :
-#   0x10 annonce : morceau = taille (4) | adresse de session de l'expéditeur (8)
-#                  | SHA-256 du fichier (32) | nom (UTF-8)
-#   0x20 données : n° / total = morceau du fichier
+# le fil, le serveur n'y voit rien). En-tête v4 : n° et total sur 32 bits
+# (fichiers de plusieurs Gio), 359 octets utiles. Un client antérieur les
+# rejette en silence (les trames v3 du 02/12 ne sont plus lues).
+# Drapeaux v4 (un seul à la fois) :
+#   0x10 annonce : morceau = taille (8) | adresse de session de l'expéditeur (8)
+#                  | SHA-256 du fichier (32) | mode (1 : 0 furtif, 1 rapide)
+#                  | id du flux rapide (16) | clé du flux rapide (32) | nom
+#   0x20 données : n° / total = morceau du fichier (mode furtif)
 #   0x40 contrôle (destinataire -> expéditeur, ou annulation) : morceau =
 #                  id de contrôle (8, anti-rejeu) | code (1) | adresse de
 #                  l'émetteur (8) | détail (morceaux manquants, par plages)
+# Mode rapide : seule l'annonce passe par le canal ; les octets passent par
+# /bulk, chiffrés avec la clé du flux (voir BulkCipher).
+#
+# Débit de session (« debit = 1 | 10 | 50 ») : le client envoie débit trames
+# par tic et le serveur lui en renvoie 2 x débit ; les fausses trames annoncent
+# le débit de leur expéditeur (champ n°) pour qu'on ne lui envoie pas plus de
+# morceaux de fichier qu'il ne peut en recevoir.
 # Pas d'horodatage : les relances se déclenchent sur un SILENCE mesuré
 # localement (horloge monotone), jamais sur une heure transmise.
 #
@@ -805,16 +815,22 @@ _FLAG_BOX = 0x02
 CTL_RELAY, CTL_STASH, CTL_CANCEL, CTL_STASH_MORE = 0, 1, 2, 3
 STASH_SERVER_FRAMES = 8          # = CHANNEL_STASH_FRAMES du serveur
 
-FRAME_VERSION_FILE = 3
+RATES = (1, 10, 50)               # débits de session (= CHANNEL_RATES du serveur)
+
+FRAME_VERSION_FILE = 4
+_HDR_FILE = struct.Struct(">BB8sIIHB")                        # n° et total sur 32 bits
+FILE_PAYLOAD = _PLAIN_BYTES - _HDR_FILE.size - _RCPT_BYTES    # 359
 FILE_META, FILE_DATA, FILE_CTL = 0x10, 0x20, 0x40
 _FILE_KINDS = (FILE_META, FILE_DATA, FILE_CTL)
-FILE_MAX_BYTES = 1024 * 1024
-FILE_MAX_FRAMES = -(-FILE_MAX_BYTES // PAYLOAD_MAX)          # 2889
-_META = struct.Struct(">I8s32s")                              # taille, expéditeur, SHA-256
-FILE_NAME_MAX = PAYLOAD_MAX - _META.size                      # octets de nom (319)
+FILE_MAX_BYTES = 4 * 1024 ** 3                                # 4 Gio
+FILE_MAX_FRAMES = -(-FILE_MAX_BYTES // FILE_PAYLOAD)
+FILE_RAM_MAX = 8 * 1024 * 1024    # au-delà (ou autosave) : écrit au fil de l'eau sur disque
+MODE_STEALTH, MODE_FAST = 0, 1
+_META = struct.Struct(">Q8s32sB16s32s")    # taille, expéditeur, SHA-256, mode, id et clé du flux rapide
+FILE_NAME_MAX = FILE_PAYLOAD - _META.size                     # octets de nom (262)
 _FCTL = struct.Struct(">8sB8s")                               # id, code, émetteur
 FCTL_DONE, FCTL_MISSING, FCTL_BAD, FCTL_REFUSED, FCTL_CANCELLED = 0, 1, 2, 3, 4
-_FCTL_MAX_RANGES = (PAYLOAD_MAX - _FCTL.size - 1) // 4       # plages (début, nombre)
+_FCTL_MAX_RANGES = (FILE_PAYLOAD - _FCTL.size - 1) // 8      # plages (début, nombre) sur 32 bits
 
 
 class FrameCodec:
@@ -856,14 +872,15 @@ class FrameCodec:
     def _plain(flags: int, msg_id: bytes, seq: int, total: int, chunk: bytes = b"",
                recipients: tuple = (), version: int = FRAME_VERSION) -> bytes:
         rcpt = b"".join(recipients[:MAX_RECIPIENTS])
-        head = _HDR.pack(version, flags, msg_id, seq, total, len(chunk), len(recipients[:MAX_RECIPIENTS]))
+        hdr = _HDR_FILE if version == FRAME_VERSION_FILE else _HDR
+        head = hdr.pack(version, flags, msg_id, seq, total, len(chunk), len(recipients[:MAX_RECIPIENTS]))
         body = head + rcpt.ljust(_RCPT_BYTES, b"\0") + chunk
         return body + bytes(_PLAIN_BYTES - len(body))
 
-    def fake(self, address: bytes) -> bytes:
+    def fake(self, address: bytes, rate: int = 1) -> bytes:
         """Fausse trame : chiffrée comme une vraie, marquée « fake » à l'intérieur ;
-        elle annonce l'adresse de session de son expéditeur."""
-        return self._seal(self._plain(_FLAG_FAKE, address, 0, 0))
+        elle annonce l'adresse de session de son expéditeur et son débit."""
+        return self._seal(self._plain(_FLAG_FAKE, address, rate, 0))
 
     def message(self, text: str, recipients, box: bool = False) -> list:
         """Découpe un message en trames de taille fixe, adressées aux sessions
@@ -882,7 +899,7 @@ class FrameCodec:
         """Trame de fichier (v3) : kind = FILE_META, FILE_DATA ou FILE_CTL.
         Scellée à chaque envoi (nonces neufs) : une relance n'est pas
         reconnaissable sur le fil comme la copie d'une trame déjà vue."""
-        if kind not in _FILE_KINDS or len(chunk) > PAYLOAD_MAX:
+        if kind not in _FILE_KINDS or len(chunk) > FILE_PAYLOAD:
             raise ValueError("trame de fichier invalide")
         return self._seal(self._plain(kind, file_id, seq, total, chunk,
                                       tuple(recipients)[:MAX_RECIPIENTS], FRAME_VERSION_FILE))
@@ -902,12 +919,18 @@ class FrameCodec:
             return None
         if len(plain) != _PLAIN_BYTES:
             return None
-        version, flags, msg_id, seq, total, length, nrcpt = _HDR.unpack_from(plain)
-        if version not in (FRAME_VERSION, FRAME_VERSION_FILE) or length > PAYLOAD_MAX or nrcpt > MAX_RECIPIENTS:
+        if plain[0] == FRAME_VERSION:
+            hdr, limit = _HDR, PAYLOAD_MAX
+        elif plain[0] == FRAME_VERSION_FILE:
+            hdr, limit = _HDR_FILE, FILE_PAYLOAD
+        else:
+            return None
+        version, flags, msg_id, seq, total, length, nrcpt = hdr.unpack_from(plain)
+        if length > limit or nrcpt > MAX_RECIPIENTS:
             return None
         if version == FRAME_VERSION_FILE and flags not in _FILE_KINDS:
             return None
-        r0 = _HDR.size
+        r0 = hdr.size
         rcpt = tuple(plain[r0 + i * _ADDR:r0 + (i + 1) * _ADDR] for i in range(nrcpt))
         c0 = r0 + _RCPT_BYTES
         chunk = plain[c0:c0 + length]
@@ -958,6 +981,7 @@ class Inbox:
     def __init__(self) -> None:
         self.address = os.urandom(_ADDR)
         self._peers: dict = {}
+        self._rates: dict = {}
         self._done: collections.OrderedDict = collections.OrderedDict()
         self._reasm = Reassembler()
         self._lock = threading.Lock()
@@ -969,6 +993,10 @@ class Inbox:
             live = [(t, a) for a, t in self._peers.items() if now - t <= self.PEER_TTL and a != self.address]
         return tuple(a for _, a in sorted(live, reverse=True)[:MAX_RECIPIENTS])
 
+    def peer_rate(self, address: bytes) -> int:
+        with self._lock:
+            return self._rates.get(address, 1)
+
     def accept(self, opened):
         """opened = FrameCodec.open(...) non nul. Renvoie ("fake", None),
         ("msg", texte), ("box", texte) (message laissé sur le serveur),
@@ -979,6 +1007,7 @@ class Inbox:
         with self._lock:
             if fake:
                 self._peers[msg_id] = time.monotonic()
+                self._rates[msg_id] = seq if seq in RATES else 1   # anciens clients : 0
                 return "fake", None
             if kind:
                 # Même règle anti-rejeu que les messages : seulement les trames
@@ -1001,31 +1030,48 @@ class Inbox:
 # ---------------------------------------------------------------------------
 # Transfert de fichiers ($/sendfile, $/save, $/files)
 #
-# Rythme constant : les trames de fichier remplacent les fausses trames quand
-# aucun message n'attend (les messages tapés passent devant). 363 octets par
-# trame, 5 trames/s : ~1,8 Ko/s, 1 Mo en ~10 min. Rien ne change sur le fil.
+# Trois niveaux de furtivité, au choix de l'utilisateur :
+#   1. FURTIF (défaut) : les morceaux remplacent les fausses trames du canal
+#      bruité ; rien ne change sur le fil. ~1,8 Ko/s au débit 1.
+#   2. DISCRET : même chose, avec un débit de session plus élevé (« debit = 10
+#      ou 50 » dans neonrelay.conf), bruit compris : ~18 ou ~90 Ko/s. Un
+#      observateur voit que la session est à haut débit, pas quand ni si un
+#      fichier passe.
+#   4. RAPIDE (« $/sendfile --rapide ») : flux direct à pleine vitesse via
+#      /bulk, chiffré de bout en bout avec une clé propre au transfert (donnée
+#      dans l'annonce, par le canal). Un observateur voit le transfert, sa
+#      taille et, en rapprochant les pics, qui le reçoit.
 #
-# Fiabilité sans horloge transmise : le destinataire qui n'entend plus rien
-# d'un fichier incomplet depuis FileReceiver.STALL secondes réclame les
-# morceaux manquants (plages) ; l'expéditeur les rescelle et les renvoie. Le
-# fichier reconstitué est vérifié par sa taille et son SHA-256 (annoncés dans
-# la trame d'annonce, chiffrée) avant d'être proposé.
+# Fiabilité du mode furtif sans horloge transmise : le destinataire qui
+# n'entend plus rien d'un fichier incomplet depuis FileReceiver.STALL secondes
+# réclame les morceaux manquants (plages) ; l'expéditeur les rescelle et les
+# renvoie. Le fichier reconstitué est vérifié (taille + SHA-256 annoncés dans
+# l'annonce chiffrée) avant d'être proposé.
 #
-# Fichier reçu : gardé en RAM jusqu'à « $/save », ou écrit tout de suite si
-# « autosave = true » dans le fichier de config (voir config_path()). Le nom
-# vient du correspondant : il est nettoyé (pas de chemin, pas de caractère de
-# contrôle ni d'inversion bidi, pas de nom réservé Windows) et un fichier
-# existant n'est JAMAIS écrasé. Sous Windows, le fichier porte la marque « venu
-# d'Internet » (Zone.Identifier) : SmartScreen / Office le traitent comme tel.
+# Fichier reçu : en RAM jusqu'à « $/save » s'il fait au plus FILE_RAM_MAX et
+# que « autosave = false » ; sinon écrit au fil de l'eau dans « dossier »
+# (nom.part, renommé une fois vérifié, effacé sinon). Le nom vient du
+# correspondant : il est nettoyé (pas de chemin, pas de caractère de contrôle
+# ni d'inversion bidi, pas de nom réservé Windows) et un fichier existant n'est
+# JAMAIS écrasé. Sous Windows, le fichier porte la marque « venu d'Internet ».
 # ---------------------------------------------------------------------------
 
 CONFIG_NAME = "neonrelay.conf"
 CONFIG_TEMPLATE = """\
 # NeonRelay : configuration du client (ce fichier est facultatif).
-# autosave = false : un fichier reçu reste en mémoire jusqu'à « $/save » (défaut).
-# autosave = true  : il est écrit tout de suite dans « dossier ».
+# Relancer le client après une modification.
+#
+# autosave = false : un fichier reçu (8 Mio au plus) reste en mémoire jusqu'à
+#                    « $/save » (défaut) ; plus gros, il est toujours écrit dans « dossier ».
+# autosave = true  : tout fichier reçu est écrit dans « dossier » dès qu'il est vérifié.
 autosave = false
 # dossier = {dossier}
+#
+# debit = 1  : FURTIF (défaut). ~2,5 Ko/s dans chaque sens en permanence ; fichiers à ~1,8 Ko/s.
+# debit = 10 : DISCRET. ~25 Ko/s montants, ~50 Ko/s descendants en permanence ; fichiers à ~18 Ko/s.
+# debit = 50 : DISCRET+. ~130 Ko/s montants, ~250 Ko/s descendants ; fichiers à ~90 Ko/s.
+# Le bruit monte avec : on voit que ta session est à haut débit, pas quand tu envoies.
+debit = 1
 """
 
 
@@ -1047,16 +1093,16 @@ def default_download_dir() -> str:
 
 
 def load_config(path: str | None = None) -> dict:
-    """{"autosave": bool, "dossier": str}. Fichier absent ou illisible : défauts."""
-    cfg = {"autosave": False, "dossier": default_download_dir()}
+    """{"autosave": bool, "dossier": str, "debit": int}. Fichier absent ou illisible : défauts."""
+    cfg = {"autosave": False, "dossier": default_download_dir(), "debit": 1}
     try:
         with open(path or config_path(), encoding="utf-8") as fh:
             lines = fh.read().splitlines()
     except (OSError, UnicodeDecodeError):
         return cfg
     for line in lines:
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
+        line = line.split("#", 1)[0].strip()
+        if not line or "=" not in line:
             continue
         name, _, value = line.partition("=")
         name, value = name.strip().lower(), value.strip().strip('"').strip("'")
@@ -1064,7 +1110,14 @@ def load_config(path: str | None = None) -> dict:
             cfg["autosave"] = value.lower() in ("1", "true", "yes", "oui", "on", "vrai")
         elif name == "dossier" and value:
             cfg["dossier"] = os.path.expanduser(value)
+        elif name in ("debit", "débit"):
+            v = value.lower().rstrip("x")
+            cfg["debit"] = int(v) if v.isdigit() and int(v) in RATES else 1
     return cfg
+
+
+def rate_label(rate: int) -> str:
+    return {1: "furtif / stealth", 10: "discret / discreet", 50: "discret+ / discreet+"}.get(rate, str(rate))
 
 
 _NAME_BAD = re.compile(r'[\x00-\x1f\x7f<>:"/\\|?*]')
@@ -1091,76 +1144,63 @@ def safe_filename(name: str) -> str:
     return (stem + ext) or "fichier"
 
 
-def write_unique(folder: str, name: str, data: bytes) -> str:
-    """Écrit dans folder sans jamais écraser (« nom (1).ext »…). Renvoie le chemin."""
-    os.makedirs(folder, exist_ok=True)
+_O_NEW = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+
+
+def _candidates(name: str):
     stem, ext = os.path.splitext(name)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    for i in range(1000):
-        path = os.path.join(folder, name if i == 0 else f"{stem} ({i}){ext}")
+    yield name
+    for i in range(1, 1000):
+        yield f"{stem} ({i}){ext}"
+
+
+def _mark_internet(path: str) -> None:
+    """Windows : marque « venu d'Internet » (flux NTFS) ; ignoré ailleurs."""
+    if os.name == "nt":
         try:
-            fd = os.open(path, flags, 0o600)
+            with open(path + ":Zone.Identifier", "w", encoding="ascii") as fh:
+                fh.write("[ZoneTransfer]\r\nZoneId=3\r\n")
+        except OSError:
+            pass
+
+
+def _open_unique(folder: str, name: str, read_too: bool = False) -> tuple[int, str]:
+    os.makedirs(folder, exist_ok=True)
+    flags = (_O_NEW & ~os.O_WRONLY) | os.O_RDWR if read_too else _O_NEW
+    for cand in _candidates(name):
+        path = os.path.join(folder, cand)
+        try:
+            return os.open(path, flags, 0o600), path
         except FileExistsError:
             continue
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-        if os.name == "nt":
-            try:  # marque « venu d'Internet » (flux NTFS) ; ignoré hors NTFS
-                with open(path + ":Zone.Identifier", "w", encoding="ascii") as fh:
-                    fh.write("[ZoneTransfer]\r\nZoneId=3\r\n")
-            except OSError:
-                pass
-        return path
     raise OSError("trop de fichiers du même nom")
 
 
-ZIP_MAX_READ = 64 * 1024 * 1024     # octets lus au plus dans un dossier à compresser
-ZIP_MAX_FILES = 10_000
-_ZIP_DATE = (1980, 1, 1, 0, 0, 0)   # date neutre : pas d'heure de modification dans le zip
+def write_unique(folder: str, name: str, data: bytes) -> str:
+    """Écrit dans folder sans jamais écraser (« nom (1).ext »…). Renvoie le chemin."""
+    fd, path = _open_unique(folder, name)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+    _mark_internet(path)
+    return path
 
 
-def zip_folder(folder: str) -> tuple[str, bytes, int]:
-    """$/sendfile sur un dossier : le compresse EN MÉMOIRE (rien sur disque).
-    Renvoie (nom.zip, octets, nb de fichiers). Les liens symboliques sont
-    ignorés (rien hors du dossier), chaque entrée porte une date et des droits
-    neutres (une date de modification trahirait l'heure et le fuseau du poste).
-    ValueError si trop gros ou illisible."""
-    import io
-    import zipfile
-
-    folder = os.path.abspath(folder)
-    base = os.path.basename(folder.rstrip("/\\")) or "dossier"
-    buf = io.BytesIO()
-    count = read = 0
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-        for root, dirs, files in os.walk(folder, followlinks=False):
-            dirs[:] = sorted(d for d in dirs if not os.path.islink(os.path.join(root, d)))
-            for name in sorted(files):
-                path = os.path.join(root, name)
-                if os.path.islink(path) or not os.path.isfile(path):
-                    continue
-                count += 1
-                read += os.path.getsize(path)
-                if count > ZIP_MAX_FILES or read > ZIP_MAX_READ:
-                    raise ValueError(f"dossier trop gros / folder too big ({ZIP_MAX_FILES} fichiers, "
-                                     f"{format_size(ZIP_MAX_READ)} lus au plus)")
-                rel = os.path.relpath(path, folder).replace(os.sep, "/")
-                info = zipfile.ZipInfo(f"{base}/{rel}", date_time=_ZIP_DATE)
-                info.compress_type = zipfile.ZIP_DEFLATED
-                info.external_attr = 0o644 << 16
-                try:
-                    with open(path, "rb") as fh:
-                        zf.writestr(info, fh.read())
-                except OSError as exc:
-                    raise ValueError(f"illisible / unreadable : {rel} ({exc.strerror})") from None
-                if buf.tell() > FILE_MAX_BYTES:
-                    raise ValueError(f"dossier trop gros une fois compressé / folder too big once "
-                                     f"compressed ({format_size(FILE_MAX_BYTES)} max)")
-    data = buf.getvalue()
-    if len(data) > FILE_MAX_BYTES:
-        raise ValueError(f"dossier trop gros une fois compressé / folder too big once "
-                         f"compressed ({format_size(FILE_MAX_BYTES)} max)")
-    return base + ".zip", data, count
+def _move_unique(src: str, folder: str, name: str) -> str:
+    """Renomme src en folder/name sans jamais écraser (lien dur puis effacement
+    sous POSIX, rename qui refuse d'écraser sous Windows)."""
+    for cand in _candidates(name):
+        path = os.path.join(folder, cand)
+        try:
+            if os.name == "nt":
+                os.rename(src, path)
+            else:
+                os.link(src, path)
+                os.unlink(src)
+            _mark_internet(path)
+            return path
+        except FileExistsError:
+            continue
+    raise OSError("trop de fichiers du même nom")
 
 
 def format_size(n: int) -> str:
@@ -1168,148 +1208,440 @@ def format_size(n: int) -> str:
         return f"{n} o"
     if n < 1024 * 1024:
         return f"{n / 1024:.1f} Kio".replace(".", ",")
-    return f"{n / 1048576:.2f} Mio".replace(".", ",")
+    if n < 1024 ** 3:
+        return f"{n / 1048576:.1f} Mio".replace(".", ",")
+    return f"{n / 1024 ** 3:.2f} Gio".replace(".", ",")
 
 
-def transfer_eta(frames: int) -> str:
-    seconds = frames * TICK
-    return f"{seconds:.0f} s" if seconds < 90 else f"{seconds / 60:.0f} min"
+def transfer_eta(frames: int, rate: int = 1) -> str:
+    seconds = frames * TICK / max(1, rate)
+    if seconds < 90:
+        return f"{seconds:.0f} s"
+    if seconds < 5400:
+        return f"{seconds / 60:.0f} min"
+    if seconds < 172800:
+        return f"{seconds / 3600:.1f} h".replace(".", ",")
+    return f"{seconds / 86400:.1f} j/d".replace(".", ",")
 
 
-def _ranges(indices) -> list:
-    """[3,4,5,9] -> [(3, 3), (9, 1)]."""
-    out: list = []
-    for i in sorted(indices):
-        if out and out[-1][0] + out[-1][1] == i:
-            out[-1] = (out[-1][0], out[-1][1] + 1)
-        else:
-            out.append((i, 1))
-    return out
+# -- Ce qu'on envoie ----------------------------------------------------------
 
+class FileSource:
+    """Un fichier sur disque (lu par morceaux, jamais chargé en entier) ou un zip
+    fabriqué par zip_folder (en mémoire, ou fichier temporaire s'il est gros)."""
+
+    def __init__(self, name: str, fh, size: int) -> None:
+        self.name = name
+        self._fh = fh
+        self.size = size
+        self._lock = threading.Lock()
+
+    @classmethod
+    def from_path(cls, path: str) -> "FileSource":
+        fh = open(path, "rb")
+        return cls(os.path.basename(path), fh, os.fstat(fh.fileno()).st_size)
+
+    @classmethod
+    def from_bytes(cls, name: str, data: bytes) -> "FileSource":
+        import io
+        return cls(name, io.BytesIO(data), len(data))
+
+    def read(self, offset: int, n: int) -> bytes:
+        with self._lock:
+            self._fh.seek(offset)
+            return self._fh.read(n)
+
+    def sha256(self) -> bytes:
+        h = hashlib.sha256()
+        for off in range(0, self.size, 1 << 20):
+            h.update(self.read(off, 1 << 20))
+        return h.digest()
+
+    def close(self) -> None:
+        try:
+            self._fh.close()      # un SpooledTemporaryFile s'efface en se fermant
+        except Exception:
+            pass
+
+
+ZIP_MAX_READ = 64 * 1024 ** 3       # octets lus au plus dans un dossier à compresser
+ZIP_MAX_FILES = 200_000
+ZIP_SPOOL = 64 * 1024 * 1024        # au-delà, le zip passe dans un fichier temporaire
+_ZIP_DATE = (1980, 1, 1, 0, 0, 0)   # date neutre : pas d'heure de modification dans le zip
+
+
+def zip_folder(folder: str, hidden: bool = False) -> tuple[FileSource, int, int, bool]:
+    """$/sendfile sur un dossier : le compresse en zip (en mémoire jusqu'à
+    ZIP_SPOOL, puis fichier temporaire effacé à la fin). Renvoie (source, nb de
+    fichiers, nb de cachés ignorés, passé sur disque ?). Les liens symboliques
+    sont ignorés (rien hors du dossier) ; les fichiers et dossiers CACHÉS
+    (« .ssh », « .bash_history »…) aussi, sauf hidden=True ; chaque entrée porte
+    une date et des droits neutres (une date de modification trahirait l'heure
+    et le fuseau du poste). ValueError si trop gros ou illisible."""
+    import shutil
+    import tempfile
+    import zipfile
+
+    folder = os.path.abspath(folder)
+    base = os.path.basename(folder.rstrip("/\\")) or "dossier"
+    spool = tempfile.SpooledTemporaryFile(max_size=ZIP_SPOOL)
+    count = read = skipped = 0
+    try:
+        with zipfile.ZipFile(spool, "w", zipfile.ZIP_DEFLATED, compresslevel=6, allowZip64=True) as zf:
+            for root, dirs, files in os.walk(folder, followlinks=False):
+                keep = []
+                for d in sorted(dirs):
+                    if os.path.islink(os.path.join(root, d)):
+                        continue
+                    if d.startswith(".") and not hidden:
+                        skipped += 1
+                        continue
+                    keep.append(d)
+                dirs[:] = keep
+                for name in sorted(files):
+                    path = os.path.join(root, name)
+                    if os.path.islink(path) or not os.path.isfile(path):
+                        continue
+                    if name.startswith(".") and not hidden:
+                        skipped += 1
+                        continue
+                    count += 1
+                    read += os.path.getsize(path)
+                    if count > ZIP_MAX_FILES or read > ZIP_MAX_READ:
+                        raise ValueError(f"dossier trop gros / folder too big ({ZIP_MAX_FILES} fichiers, "
+                                         f"{format_size(ZIP_MAX_READ)} lus au plus)")
+                    rel = os.path.relpath(path, folder).replace(os.sep, "/")
+                    info = zipfile.ZipInfo(f"{base}/{rel}", date_time=_ZIP_DATE)
+                    info.compress_type = zipfile.ZIP_DEFLATED
+                    info.external_attr = 0o644 << 16
+                    try:
+                        with open(path, "rb") as src, zf.open(info, "w", force_zip64=True) as dst:
+                            shutil.copyfileobj(src, dst, 1 << 20)
+                    except OSError as exc:
+                        raise ValueError(f"illisible / unreadable : {rel} ({exc.strerror})") from None
+                    if spool.tell() > FILE_MAX_BYTES:
+                        raise ValueError(f"dossier trop gros une fois compressé / folder too big once "
+                                         f"compressed ({format_size(FILE_MAX_BYTES)} max)")
+        size = spool.seek(0, 2)
+    except BaseException:
+        spool.close()
+        raise
+    if size > FILE_MAX_BYTES:
+        spool.close()
+        raise ValueError(f"dossier trop gros une fois compressé / folder too big once "
+                         f"compressed ({format_size(FILE_MAX_BYTES)} max)")
+    return FileSource(base + ".zip", spool, size), count, skipped, bool(getattr(spool, "_rolled", False))
+
+
+# -- Où va ce qu'on reçoit ----------------------------------------------------
+
+class _Sink:
+    """Destination d'un fichier reçu : RAM (petit, sans autosave) ou disque
+    (nom.part dans « dossier », écrit au fil de l'eau, à n'importe quel endroit)."""
+
+    def __init__(self, name: str, size: int, cfg: dict) -> None:
+        self.name = name
+        self.size = size
+        self.ram = None
+        self.fh = None
+        self.part = ""
+        self.folder = cfg["dossier"]
+        self._lock = threading.Lock()
+        if size <= FILE_RAM_MAX and not cfg["autosave"]:
+            self.ram = bytearray(size)
+            return
+        import shutil
+        os.makedirs(self.folder, exist_ok=True)
+        if shutil.disk_usage(self.folder).free < size + 64 * 1024 * 1024:
+            raise OSError(f"espace disque insuffisant dans {self.folder} / not enough disk space")
+        fd, self.part = _open_unique(self.folder, name + ".part", read_too=True)
+        self.fh = os.fdopen(fd, "w+b")
+        self.fh.truncate(size)
+
+    @property
+    def on_disk(self) -> bool:
+        return self.ram is None
+
+    def write(self, offset: int, data: bytes) -> None:
+        if offset + len(data) > self.size:
+            raise ValueError("morceau hors du fichier")
+        with self._lock:
+            if self.ram is not None:
+                self.ram[offset:offset + len(data)] = data
+            else:
+                self.fh.seek(offset)
+                self.fh.write(data)
+
+    def digest(self) -> bytes:
+        with self._lock:
+            if self.ram is not None:
+                return hashlib.sha256(self.ram).digest()
+            self.fh.flush()
+            self.fh.seek(0)
+            h = hashlib.sha256()
+            for block in iter(lambda: self.fh.read(1 << 20), b""):
+                h.update(block)
+            return h.digest()
+
+    def finish(self) -> tuple[str, object]:
+        """("ram", octets) ou ("disk", chemin final)."""
+        with self._lock:
+            if self.ram is not None:
+                return "ram", bytes(self.ram)
+            self.fh.close()
+            return "disk", _move_unique(self.part, self.folder, self.name)
+
+    def abort(self) -> None:
+        with self._lock:
+            self.ram = b""
+            if self.fh is not None:
+                try:
+                    self.fh.close()
+                except OSError:
+                    pass
+                try:
+                    os.unlink(self.part)
+                except OSError:
+                    pass
+
+
+# -- Flux rapide (/bulk) ------------------------------------------------------
+#
+# Enregistrements : longueur (4) | AES-256-GCM(K2)( XSalsa20-Poly1305(K1)( fin (1) | données ) ).
+# K1, K2 tirées de la clé du transfert (32 octets aléatoires, annoncés dans le
+# canal chiffré) ; nonces = n° d'enregistrement (clé neuve à chaque transfert) ;
+# le n° et l'id du transfert sont authentifiés : un enregistrement déplacé,
+# rejoué ou retiré est refusé, et la fin est authentifiée (pas de troncature).
+
+BULK_BLOCK = 64 * 1024
+_BULK_AAD = b"neonrelay-bulk-v1"
+
+
+class BulkCipher:
+    def __init__(self, key: bytes, tid: bytes) -> None:
+        from nacl import bindings
+        from nacl.secret import SecretBox
+        self._box = SecretBox(hashlib.blake2b(key=key, digest_size=32, person=b"nr-bulk-k1").digest())
+        self._k2 = hashlib.blake2b(key=key, digest_size=32, person=b"nr-bulk-k2").digest()
+        self._enc = bindings.crypto_aead_aes256gcm_encrypt
+        self._dec = bindings.crypto_aead_aes256gcm_decrypt
+        self._tid = tid
+
+    def _nonces(self, i: int) -> tuple[bytes, bytes, bytes]:
+        n = i.to_bytes(8, "big")
+        return bytes(16) + n, bytes(4) + n, _BULK_AAD + self._tid + n
+
+    def seal(self, i: int, final: bool, data: bytes) -> bytes:
+        n24, n12, aad = self._nonces(i)
+        inner = self._box.encrypt(bytes((1 if final else 0,)) + data, n24).ciphertext
+        out = self._enc(inner, aad, n12, self._k2)
+        return struct.pack(">I", len(out)) + out
+
+    def open(self, i: int, sealed: bytes) -> tuple[bool, bytes]:
+        n24, n12, aad = self._nonces(i)
+        plain = self._box.decrypt(self._dec(sealed, aad, n12, self._k2), n24)
+        return plain[0] == 1, plain[1:]
+
+
+_BULK_RECORD_MAX = BULK_BLOCK + 1 + 16 + 16
+
+
+# -- Expéditeur ---------------------------------------------------------------
 
 class _OutFile:
-    def __init__(self, name: str, data: bytes, recipients: tuple) -> None:
+    def __init__(self, source: FileSource, recipients: tuple, mode: int = MODE_STEALTH) -> None:
         self.id = os.urandom(8)
-        self.name = name
-        self.data = data
-        self.sha = hashlib.sha256(data).digest()
-        self.total = max(1, -(-len(data) // PAYLOAD_MAX))
+        self.source = source
+        self.name = source.name
+        self.size = source.size
+        self.sha = source.sha256()
+        self.mode = mode
+        self.tid = os.urandom(16) if mode == MODE_FAST else bytes(16)
+        self.bulk_key = os.urandom(32) if mode == MODE_FAST else bytes(32)
+        self.total = max(1, -(-source.size // FILE_PAYLOAD))
         self.recipients = recipients
-        self.pending: collections.deque = collections.deque([-1, *range(self.total)])  # -1 = annonce
-        self.queued = set(self.pending)
+        self.cursor = -1                # -1 = annonce, puis 0..total-1 (premier envoi)
+        self.retry: collections.deque = collections.deque()   # relances (n°, ou -1 = annonce)
+        self.retry_set: set = set()
         self.finished: dict = {}        # adresse -> code (FCTL_DONE, FCTL_BAD, FCTL_REFUSED)
         self.last = time.monotonic()
         self.announces = 0
         self.sent = 0                   # trames de données sorties au moins une fois
         self.shown = 0                  # dernier palier de progression affiché
 
+    @property
+    def pending(self) -> bool:
+        return bool(self.retry) or self.cursor < self.total
+
+    def meta_chunk(self, address: bytes) -> bytes:
+        return (_META.pack(self.size, address, self.sha, self.mode, self.tid, self.bulk_key)
+                + self.name.encode("utf-8"))
+
 
 class FileSender:
-    """Fichiers sortants, un à la fois (les suivants attendent). Fournit à
-    l'Outbox une trame de fichier à chaque tic où aucun message n'attend."""
+    """Fichiers sortants en mode furtif, un à la fois (les suivants attendent).
+    Fournit à l'Outbox des trames de fichier, au plus « budget » par tic : le
+    plus petit débit parmi le nôtre et celui des destinataires (on n'envoie pas
+    plus qu'ils ne peuvent recevoir). Les transferts rapides sont suivis ici
+    aussi (accusés de réception), mais leurs octets passent par /bulk."""
 
     MAX_JOBS = 4
     IDLE = 60.0          # s de silence des destinataires, file vide, avant de réannoncer
     MAX_ANNOUNCES = 2    # puis abandon (destinataire parti, ou ancien client)
 
-    def __init__(self, codec: FrameCodec, address: bytes, say) -> None:
+    def __init__(self, codec: FrameCodec, address: bytes, say, rate: int = 1, peer_rate=None,
+                 online=None) -> None:
         self._codec = codec
         self._address = address
         self._say = say
+        self.rate = rate
+        self._peer_rate = peer_rate or (lambda a: 1)
+        self._online = online or (lambda: ())
         self._jobs: collections.deque = collections.deque()
+        self._fast: dict = {}           # id -> _OutFile (transferts rapides en cours)
         self._lock = threading.Lock()
-        self._cancel_frame = None
+        self._cancel_frames: list = []
 
-    def add(self, name: str, data: bytes, recipients: tuple) -> _OutFile:
-        if len(data) > FILE_MAX_BYTES:
-            raise ValueError(f"fichier trop gros / file too big ({format_size(FILE_MAX_BYTES)} max)")
-        if not recipients:
-            raise ValueError("aucun correspondant en ligne / no peer online")
+    def check_name(self, name: str) -> str:
         name = safe_filename(name)
         while len(name.encode("utf-8")) > FILE_NAME_MAX:
             name = name[:-1]
+        return name
+
+    def add(self, source: FileSource, recipients: tuple, mode: int = MODE_STEALTH) -> _OutFile:
+        if source.size > FILE_MAX_BYTES:
+            raise ValueError(f"fichier trop gros / file too big ({format_size(FILE_MAX_BYTES)} max)")
+        if not recipients:
+            raise ValueError("aucun correspondant en ligne / no peer online")
+        source.name = self.check_name(source.name)
         with self._lock:
-            if len(self._jobs) >= self.MAX_JOBS:
+            if mode == MODE_STEALTH and len(self._jobs) >= self.MAX_JOBS:
                 raise ValueError(f"{self.MAX_JOBS} fichiers en attente au plus / at most {self.MAX_JOBS} queued")
-            job = _OutFile(name, data, tuple(recipients)[:MAX_RECIPIENTS])
-            self._jobs.append(job)
+        job = _OutFile(source, tuple(recipients)[:MAX_RECIPIENTS], mode)
+        with self._lock:
+            if mode == MODE_FAST:
+                self._fast[job.id] = job
+            else:
+                self._jobs.append(job)
         return job
+
+    def meta_frame(self, job: _OutFile) -> bytes:
+        return self._codec.file_frame(FILE_META, job.id, 0, job.total, job.meta_chunk(self._address),
+                                      job.recipients)
+
+    def fast_done(self, job: _OutFile) -> None:
+        with self._lock:
+            self._fast.pop(job.id, None)
+        job.source.close()
+
+    def real_cap(self) -> int:
+        """Vraies trames permises par tic : le plus petit débit parmi le nôtre et
+        celui des présents. Le serveur ne transmet à une session de débit r que
+        les r premières positions de chacun de nos tics : nos vraies trames
+        doivent donc toutes tenir dans ces positions."""
+        return max(1, min([self.rate] + [self._peer_rate(a) for a in self._online()]))
+
+    def has_work(self) -> bool:
+        with self._lock:
+            return bool(self._cancel_frames) or any(j.pending for j in self._jobs[:1])
 
     def busy(self) -> int:
         with self._lock:
-            return len(self._jobs)
+            return len(self._jobs) + len(self._fast)
 
     def status(self) -> list:
         with self._lock:
-            return [(j.name, len(j.data), j.sent, j.total, len(j.finished), len(j.recipients), i == 0)
-                    for i, j in enumerate(self._jobs)]
+            out = [(j.name, j.size, j.sent, j.total, len(j.finished), len(j.recipients), i == 0, "furtif")
+                   for i, j in enumerate(self._jobs)]
+            out += [(j.name, j.size, j.sent, j.total, len(j.finished), len(j.recipients), True, "rapide")
+                    for j in self._fast.values()]
+        return out
+
+    def eta_rate(self, recipients: tuple) -> int:
+        return self.real_cap()
 
     def cancel(self) -> int:
-        """Abandonne tout ; prévient les destinataires du fichier en cours."""
+        """Abandonne les envois furtifs ; prévient les destinataires du fichier en cours."""
         with self._lock:
             jobs, self._jobs = list(self._jobs), collections.deque()
-        if jobs and (jobs[0].sent or -1 not in jobs[0].queued):
-            self._cancel_frame = self._ctl_frame(jobs[0], FCTL_CANCELLED)
+        if jobs and (jobs[0].sent or jobs[0].cursor >= 0):
+            self._cancel_frames.append(self._ctl_frame(jobs[0], FCTL_CANCELLED))
+        for j in jobs:
+            j.source.close()
         return len(jobs)
 
     def clear(self) -> None:
         with self._lock:
+            jobs = list(self._jobs) + list(self._fast.values())
             self._jobs.clear()
-        self._cancel_frame = None
+            self._fast.clear()
+        self._cancel_frames = []
+        for j in jobs:
+            j.source.close()
 
     def _ctl_frame(self, job: _OutFile, code: int) -> bytes:
         chunk = _FCTL.pack(os.urandom(8), code, self._address)
         return self._codec.file_frame(FILE_CTL, job.id, 0, 0, chunk, job.recipients)
 
+    def _closing_message(self, job: _OutFile, timeout: bool) -> str:
+        ok = sum(1 for c in job.finished.values() if c == FCTL_DONE)
+        if timeout:
+            return (f"⚠️  {job.name} : confirmé par {ok}/{len(job.recipients)} seulement "
+                    f"(parti, ou client trop ancien) / only confirmed by {ok}/{len(job.recipients)}")
+        return (f"✅ {job.name} : reçu et vérifié par {ok}/{len(job.recipients)} "
+                f"correspondant(s) / received and verified")
+
     def next_frame(self) -> bytes | None:
         """Trame de fichier à envoyer maintenant, ou None (fausse trame à la place)."""
-        if self._cancel_frame is not None:
-            frame, self._cancel_frame = self._cancel_frame, None
-            return frame
-        done_msg = None
+        if self._cancel_frames:
+            return self._cancel_frames.pop(0)
+        msgs = []
+        frame = None
         with self._lock:
+            job = None
             while self._jobs:
                 job = self._jobs[0]
                 if job.pending:
                     break
                 if all(a in job.finished for a in job.recipients):
                     self._jobs.popleft()
-                    ok = sum(1 for c in job.finished.values() if c == FCTL_DONE)
-                    done_msg = (f"✅ {job.name} : reçu et vérifié par {ok}/{len(job.recipients)} "
-                                f"correspondant(s) / received and verified")
+                    msgs.append(self._closing_message(job, False))
+                    job.source.close()
+                    job = None
                     continue
                 if time.monotonic() - job.last < self.IDLE:
-                    return None
+                    job = None
+                    break
                 if job.announces < self.MAX_ANNOUNCES:
                     job.announces += 1
-                    job.pending.append(-1)
-                    job.queued.add(-1)
+                    job.retry.append(-1)
+                    job.retry_set.add(-1)
                     job.last = time.monotonic()
                     break
                 self._jobs.popleft()
-                ok = sum(1 for c in job.finished.values() if c == FCTL_DONE)
-                done_msg = (f"⚠️  {job.name} : confirmé par {ok}/{len(job.recipients)} seulement "
-                            f"(parti, ou client trop ancien) / only confirmed by {ok}/{len(job.recipients)}")
-            else:
+                msgs.append(self._closing_message(job, True))
+                job.source.close()
                 job = None
-            frame = None
-            if job is not None:
-                idx = job.pending.popleft()
-                job.queued.discard(idx)
+            if job is not None and job.pending:
+                if job.retry:
+                    idx = job.retry.popleft()
+                    job.retry_set.discard(idx)
+                else:
+                    idx = job.cursor
+                    job.cursor += 1
                 job.last = time.monotonic()
                 if idx < 0:
-                    chunk = _META.pack(len(job.data), self._address, job.sha) + job.name.encode("utf-8")
-                    frame = self._codec.file_frame(FILE_META, job.id, 0, job.total, chunk, job.recipients)
+                    frame = self.meta_frame(job)
                 else:
-                    piece = job.data[idx * PAYLOAD_MAX:(idx + 1) * PAYLOAD_MAX]
+                    piece = job.source.read(idx * FILE_PAYLOAD, FILE_PAYLOAD)
                     frame = self._codec.file_frame(FILE_DATA, job.id, idx, job.total, piece, job.recipients)
                     job.sent = max(job.sent, idx + 1)
                     step = job.sent * 4 // job.total
                     if 0 < step < 4 and step > job.shown:
                         job.shown = step
-                        done_msg = f"📤 {job.name} : {step * 25} %"
-        if done_msg:
-            self._say(done_msg)
+                        msgs.append(f"📤 {job.name} : {step * 25} %")
+        for m in msgs:
+            self._say(m)
         return frame
 
     def on_control(self, file_id: bytes, chunk: bytes) -> None:
@@ -1318,44 +1650,92 @@ class FileSender:
             return
         _, code, sender = _FCTL.unpack_from(chunk)
         detail = chunk[_FCTL.size:]
-        msg = None
+        msgs = []
         with self._lock:
-            job = next((j for j in self._jobs if j.id == file_id), None)
+            job = next((j for j in self._jobs if j.id == file_id), None) or self._fast.get(file_id)
             if job is None or sender not in job.recipients:
                 return
             job.last = time.monotonic()
-            if code == FCTL_MISSING and detail:
-                if detail[0] & 1 and -1 not in job.queued:
-                    job.pending.appendleft(-1)
-                    job.queued.add(-1)
+            if code == FCTL_MISSING and detail and job.mode == MODE_STEALTH:
+                if detail[0] & 1 and -1 not in job.retry_set:
+                    job.retry.appendleft(-1)
+                    job.retry_set.add(-1)
                 body = detail[1:]
-                for k in range(min(len(body) // 4, _FCTL_MAX_RANGES)):
-                    start, count = struct.unpack_from(">HH", body, 4 * k)
-                    for idx in range(start, min(start + count, job.total)):
-                        if idx not in job.queued:
-                            job.pending.append(idx)
-                            job.queued.add(idx)
+                for k in range(min(len(body) // 8, _FCTL_MAX_RANGES)):
+                    start, count = struct.unpack_from(">II", body, 8 * k)
+                    for idx in range(start, min(start + count, job.total, job.cursor)):
+                        if idx not in job.retry_set:
+                            job.retry.append(idx)
+                            job.retry_set.add(idx)
                 job.finished.pop(sender, None)
             elif code in (FCTL_DONE, FCTL_BAD, FCTL_REFUSED):
                 if sender not in job.finished:
                     job.finished[sender] = code
                     if code == FCTL_BAD:
-                        msg = f"⚠️  {job.name} : empreinte fausse chez un correspondant / bad checksum at a peer"
+                        msgs.append(f"⚠️  {job.name} : empreinte fausse chez un correspondant / bad checksum at a peer")
                     elif code == FCTL_REFUSED:
-                        msg = f"⚠️  {job.name} : refusé par un correspondant (mémoire pleine) / refused by a peer (memory full)"
-        if msg:
-            self._say(msg)
+                        msgs.append(f"⚠️  {job.name} : refusé par un correspondant (mémoire ou disque plein) / "
+                                    f"refused by a peer (memory or disk full)")
+                    if job.mode == MODE_FAST and all(a in job.finished for a in job.recipients):
+                        msgs.append(self._closing_message(job, False))
+                        self._fast.pop(job.id, None)
+        for m in msgs:
+            self._say(m)
 
+
+def send_fast(key: "Key", job: _OutFile, say, on_end) -> None:
+    """Pousse le fichier dans /bulk (fil séparé). on_end() à la fin, réussite ou non."""
+    cipher = BulkCipher(job.bulk_key, job.tid)
+    nblocks = max(1, -(-job.size // BULK_BLOCK))
+    shown = [0]
+
+    def records():
+        for i in range(nblocks):
+            data = job.source.read(i * BULK_BLOCK, BULK_BLOCK)
+            yield cipher.seal(i, i == nblocks - 1, data)
+            job.sent = i + 1
+            step = (i + 1) * 4 // nblocks
+            if 0 < step < 4 and step > shown[0]:
+                shown[0] = step
+                say(f"⚡📤 {job.name} : {step * 25} %")
+
+    try:
+        time.sleep(1.0)   # laisser l'annonce arriver aux destinataires
+        conn = connect(key, timeout=120)
+        try:
+            conn.request("POST", f"/bulk/{key.token}/{job.tid.hex()}", body=records(), encode_chunked=True,
+                         headers={_PW_HEADER: key.password, "Content-Type": "application/octet-stream",
+                                  "X-NeonRelay-Receivers": str(len(job.recipients))})
+            status = conn.getresponse().status
+        finally:
+            conn.close()
+        if status == 408:
+            say(f"❌ {job.name} : aucun destinataire n'a ouvert le flux rapide (client trop ancien ?) / "
+                f"no receiver opened the fast stream")
+        elif status != 204:
+            say(f"❌ {job.name} : flux rapide refusé / fast stream refused ({_http_error(status)})")
+        else:
+            say(f"⚡ {job.name} : envoyé, en attente de vérification / sent, waiting for verification")
+            return
+    except (OSError, http.client.HTTPException, CertError) as exc:
+        say(f"❌ {job.name} : flux rapide coupé / fast stream cut ({exc})")
+    on_end(job)
+
+
+# -- Destinataire -------------------------------------------------------------
 
 class _InFile:
     def __init__(self, file_id: bytes, total: int) -> None:
         self.id = file_id
         self.total = total
-        self.parts: dict = {}
+        self.have = bytearray(total)    # 1 octet par morceau (≤ 12 Mo pour 4 Gio)
+        self.got = 0
+        self.sink = None
         self.size = None
         self.sha = b""
         self.name = ""
         self.sender = None
+        self.mode = MODE_STEALTH
         self.last = time.monotonic()
         self.nacks = 0
         self.shown = 0
@@ -1363,19 +1743,20 @@ class _InFile:
 
 class FileReceiver:
     """Fichiers entrants : réassemblage, relances, vérification, puis RAM
-    ($/save) ou disque (autosave). Tout le reste vit en RAM."""
+    ($/save) ou disque. Le mode rapide lit /bulk dans un fil séparé."""
 
     STALL = 6.0          # s de silence d'un fichier incomplet avant de réclamer les manquants
     MAX_NACKS = 12       # réclamations sans aucun progrès avant abandon
     MAX_ACTIVE = 4       # fichiers en cours de réception
-    MAX_KEPT = 8         # fichiers reçus gardés en RAM (8 Mio au plus)
+    MAX_KEPT = 8         # fichiers reçus gardés en RAM (8 Mio chacun au plus)
 
-    def __init__(self, codec: FrameCodec, inbox: Inbox, outbox, say, config: dict) -> None:
+    def __init__(self, codec: FrameCodec, inbox: Inbox, outbox, say, config: dict, key=None) -> None:
         self._codec = codec
         self._inbox = inbox
         self._outbox = outbox
         self._say = say
         self.config = config
+        self._key = key
         self._active: dict = {}
         self._completed: collections.OrderedDict = collections.OrderedDict()  # id -> expéditeur
         self._seen_ctl: collections.OrderedDict = collections.OrderedDict()
@@ -1387,11 +1768,27 @@ class FileReceiver:
         chunk = _FCTL.pack(os.urandom(8), code, self._inbox.address) + detail
         self._outbox.put([self._codec.file_frame(FILE_CTL, file_id, 0, 0, chunk, to)])
 
-    def _missing_detail(self, f: _InFile) -> bytes:
+    NACK_FRAMES = 8      # trames de réclamation au plus par relance (42 plages chacune)
+
+    @staticmethod
+    def _missing_ranges(f: _InFile, limit: int = _FCTL_MAX_RANGES) -> list:
+        out, pos, have = [], 0, f.have
+        while len(out) < limit:
+            start = have.find(0, pos)
+            if start < 0:
+                break
+            end = have.find(1, start)
+            end = f.total if end < 0 else end
+            out.append((start, end - start))
+            pos = end
+        return out
+
+    def _missing_details(self, f: _InFile) -> list:
+        """Une ou plusieurs réclamations (pertes éparpillées : beaucoup de plages)."""
         need_meta = 1 if f.size is None else 0
-        missing = [i for i in range(f.total) if i not in f.parts]
-        rng = _ranges(missing)[:_FCTL_MAX_RANGES]
-        return bytes((need_meta,)) + b"".join(struct.pack(">HH", s, n) for s, n in rng)
+        rng = self._missing_ranges(f, _FCTL_MAX_RANGES * self.NACK_FRAMES) or [(0, 0)]
+        return [bytes((need_meta,)) + b"".join(struct.pack(">II", s, n) for s, n in rng[i:i + _FCTL_MAX_RANGES])
+                for i in range(0, len(rng), _FCTL_MAX_RANGES)]
 
     def _recipients_for(self, f: _InFile) -> tuple:
         # Expéditeur inconnu (annonce perdue) : on demande à tous les présents,
@@ -1411,24 +1808,23 @@ class FileReceiver:
                 self._seen_ctl[ctl_id] = None
                 while len(self._seen_ctl) > 10_000:
                     self._seen_ctl.popitem(last=False)
-                if code == FCTL_CANCELLED:
-                    f = self._active.get(file_id)
-                    if f is not None and f.sender == sender:
-                        del self._active[file_id]
-                        msg = f"🗑️  {f.name or 'fichier'} : envoi annulé par l'expéditeur / cancelled by sender"
-                    else:
-                        return None
-                else:
+                if code != FCTL_CANCELLED:
                     return ("ctl", file_id, chunk)
-            self._say(msg)
+                f = self._active.get(file_id)
+                if f is None or f.sender != sender:
+                    return None
+                del self._active[file_id]
+                if f.sink:
+                    f.sink.abort()
+            self._say(f"🗑️  {f.name or 'fichier'} : envoi annulé par l'expéditeur / cancelled by sender")
             return None
 
         msgs: list = []
+        start_fast = None
         with self._lock:
             if file_id in self._completed:
                 if kind == FILE_META:   # notre accusé s'est perdu : on le redit
-                    sender = self._completed[file_id]
-                    self._send_ctl(file_id, FCTL_DONE, (sender,))
+                    self._send_ctl(file_id, FCTL_DONE, (self._completed[file_id],))
                 return None
             if not 1 <= total <= FILE_MAX_FRAMES:
                 return None
@@ -1436,7 +1832,7 @@ class FileReceiver:
             if f is None:
                 if len(self._active) >= self.MAX_ACTIVE:
                     if kind == FILE_META and len(chunk) >= _META.size:
-                        self._send_ctl(file_id, FCTL_REFUSED, (chunk[4:12],))
+                        self._send_ctl(file_id, FCTL_REFUSED, (chunk[8:16],))
                     return None
                 f = self._active[file_id] = _InFile(file_id, total)
             if f.total != total:
@@ -1445,59 +1841,142 @@ class FileReceiver:
             if kind == FILE_META:
                 if f.size is not None or len(chunk) < _META.size:
                     return None
-                size, sender, sha = _META.unpack_from(chunk)
+                size, sender, sha, mode, tid, bkey = _META.unpack_from(chunk)
                 name = safe_filename(chunk[_META.size:].decode("utf-8", "replace"))
-                if size > FILE_MAX_BYTES or total != max(1, -(-size // PAYLOAD_MAX)):
+                if (size > FILE_MAX_BYTES or total != max(1, -(-size // FILE_PAYLOAD))
+                        or mode not in (MODE_STEALTH, MODE_FAST)):
                     del self._active[file_id]
                     self._send_ctl(file_id, FCTL_REFUSED, (sender,))
                     return None
-                f.size, f.sender, f.sha, f.name = size, sender, sha, name
-                if len(self.kept) >= self.MAX_KEPT and not self.config["autosave"]:
+                f.sender, f.name, f.mode = sender, name, mode
+                full = (len(self.kept) >= self.MAX_KEPT and not self.config["autosave"]
+                        and size <= FILE_RAM_MAX)
+                try:
+                    if full:
+                        raise OSError(f"{self.MAX_KEPT} fichiers déjà en mémoire, $/save ou $/files clear / memory full")
+                    f.sink = _Sink(name, size, self.config)
+                except OSError as exc:
                     del self._active[file_id]
                     self._send_ctl(file_id, FCTL_REFUSED, (sender,))
-                    msgs.append(f"⚠️  {name} refusé : {self.MAX_KEPT} fichiers déjà en mémoire, "
-                                f"$/save ou $/files clear / refused: memory full")
+                    msgs.append(f"⚠️  {name} ({format_size(size)}) refusé / refused : {exc}")
                 else:
-                    msgs.append(f"📎 fichier entrant / incoming file : {name} ({format_size(size)}), "
-                                f"~{transfer_eta(total)}")
+                    f.size, f.sha = size, sha
+                    where = f" → {f.sink.part}" if f.sink.on_disk else ""
+                    if mode == MODE_FAST:
+                        msgs.append(f"⚡📎 fichier entrant, MODE RAPIDE / incoming file, FAST MODE : {name} "
+                                    f"({format_size(size)}){where}")
+                        start_fast = (f, tid, bkey)
+                    else:
+                        msgs.append(f"📎 fichier entrant / incoming file : {name} ({format_size(size)}), "
+                                    f"~{transfer_eta(total, min(self._outbox.rate, self._inbox.peer_rate(sender)))}{where}")
             elif kind == FILE_DATA:
-                if seq >= total or seq in f.parts or len(chunk) > PAYLOAD_MAX:
+                if f.mode == MODE_FAST or seq >= total or f.have[seq] or len(chunk) > FILE_PAYLOAD:
                     return None
-                f.parts[seq] = chunk
-                f.nacks = 0
-                step = len(f.parts) * 4 // f.total
-                if f.size is not None and 0 < step < 4 and step > f.shown:
-                    f.shown = step
-                    msgs.append(f"📥 {f.name} : {step * 25} %")
-            if f.size is not None and len(f.parts) == f.total:
+                if f.sink is None:
+                    return None          # annonce pas encore reçue : il sera redemandé
+                try:
+                    f.sink.write(seq * FILE_PAYLOAD, chunk)
+                except (OSError, ValueError) as exc:
+                    del self._active[file_id]
+                    f.sink.abort()
+                    self._send_ctl(file_id, FCTL_REFUSED, (f.sender,))
+                    msgs.append(f"❌ {f.name} : écriture impossible / write failed ({exc})")
+                else:
+                    f.have[seq] = 1
+                    f.got += 1
+                    f.nacks = 0
+                    step = f.got * 4 // f.total
+                    if 0 < step < 4 and step > f.shown:
+                        f.shown = step
+                        msgs.append(f"📥 {f.name} : {step * 25} %")
+            if f.mode == MODE_STEALTH and f.sink is not None and f.got == f.total and file_id in self._active:
                 msgs.append(self._finish(f))
         for m in msgs:
             if m:
                 self._say(m)
+        if start_fast:
+            threading.Thread(target=self._receive_fast, args=start_fast, daemon=True, name="bulk-in").start()
         return None
 
     def _finish(self, f: _InFile) -> str:
         """Fichier complet (verrou tenu) : vérifie, accuse réception, range."""
-        del self._active[f.id]
-        data = b"".join(f.parts[i] for i in range(f.total))
-        if len(data) != f.size or not hmac.compare_digest(hashlib.sha256(data).digest(), f.sha):
+        self._active.pop(f.id, None)
+        if not hmac.compare_digest(f.sink.digest(), f.sha):
+            f.sink.abort()
             self._send_ctl(f.id, FCTL_BAD, (f.sender,))
             return f"❌ {f.name} : fichier altéré, jeté / corrupted file, dropped"
+        try:
+            where, value = f.sink.finish()
+        except OSError as exc:
+            f.sink.abort()
+            self._send_ctl(f.id, FCTL_REFUSED, (f.sender,))
+            return f"❌ {f.name} : enregistrement impossible / could not save ({exc})"
         self._completed[f.id] = f.sender
         while len(self._completed) > 1000:
             self._completed.popitem(last=False)
         self._send_ctl(f.id, FCTL_DONE, (f.sender,))
+        if where == "disk":
+            return f"📎 ✅ {f.name} reçu et vérifié, enregistré / saved : {value}"
         if self.config["autosave"]:
             try:
-                path = write_unique(self.config["dossier"], f.name, data)
+                path = write_unique(self.config["dossier"], f.name, value)
                 return f"📎 ✅ {f.name} reçu et vérifié, enregistré / saved : {path}"
             except OSError as exc:
-                self.kept.append((f.name, data))
+                self.kept.append((f.name, value))
                 return (f"⚠️  {f.name} reçu mais NON enregistré ({exc}) : gardé en mémoire, "
                         f"$/save {len(self.kept)} [chemin]")
-        self.kept.append((f.name, data))
-        return (f"📎 ✅ {f.name} reçu et vérifié / received and verified ({format_size(len(data))}) — "
+        self.kept.append((f.name, value))
+        return (f"📎 ✅ {f.name} reçu et vérifié / received and verified ({format_size(f.size)}) — "
                 f"$/save {len(self.kept)} [chemin / path]")
+
+    def _receive_fast(self, f: _InFile, tid: bytes, bkey: bytes) -> None:
+        """Mode rapide : lit /bulk, déchiffre, écrit, vérifie."""
+        cipher = BulkCipher(bkey, tid)
+        offset = i = 0
+        ended = False
+        shown = 0
+        error = ""
+        try:
+            conn = connect(self._key, timeout=120)
+            try:
+                conn.request("GET", f"/bulk/{self._key.token}/{tid.hex()}",
+                             headers={_PW_HEADER: self._key.password})
+                resp = conn.getresponse()
+                if resp.status != 200:
+                    raise RuntimeError(_http_error(resp.status))
+                while not ended:
+                    head = resp.read(4)
+                    if len(head) < 4:
+                        break
+                    n = struct.unpack(">I", head)[0]
+                    if n > _BULK_RECORD_MAX:
+                        raise ValueError("enregistrement trop gros")
+                    sealed = _read_exact(resp, n)
+                    ended, data = cipher.open(i, sealed)
+                    f.sink.write(offset, data)
+                    offset += len(data)
+                    i += 1
+                    f.last = time.monotonic()
+                    step = offset * 4 // max(1, f.size)
+                    if 0 < step < 4 and step > shown:
+                        shown = step
+                        self._say(f"⚡📥 {f.name} : {step * 25} %")
+            finally:
+                conn.close()
+        except Exception as exc:          # réseau, déchiffrement (altération), disque
+            error = str(exc) or exc.__class__.__name__
+        with self._lock:
+            if self._active.get(f.id) is not f:
+                return                    # annulé ou effacé entre-temps
+            if not ended or offset != f.size:
+                self._active.pop(f.id, None)
+                f.sink.abort()
+                self._send_ctl(f.id, FCTL_BAD, (f.sender,))
+                msg = (f"❌ {f.name} : flux rapide interrompu / fast stream interrupted "
+                       f"({format_size(offset)}/{format_size(f.size)}{', ' + error if error else ''})")
+            else:
+                msg = self._finish(f)
+        self._say(msg)
 
     # -- relances (appelé ~ chaque seconde) -------------------------------
     def tick(self) -> None:
@@ -1505,16 +1984,19 @@ class FileReceiver:
         msgs = []
         with self._lock:
             for f in list(self._active.values()):
-                if now - f.last < self.STALL:
+                if f.mode == MODE_FAST or now - f.last < self.STALL:
                     continue
                 if f.nacks >= self.MAX_NACKS:
                     del self._active[f.id]
-                    msgs.append(f"❌ {f.name or 'fichier'} : réception abandonnée ({len(f.parts)}/{f.total}) "
+                    if f.sink:
+                        f.sink.abort()
+                    msgs.append(f"❌ {f.name or 'fichier'} : réception abandonnée ({f.got}/{f.total}) "
                                 f"/ transfer abandoned")
                     continue
                 to = self._recipients_for(f)
                 if to:
-                    self._send_ctl(f.id, FCTL_MISSING, to, self._missing_detail(f))
+                    for detail in self._missing_details(f):
+                        self._send_ctl(f.id, FCTL_MISSING, to, detail)
                 f.nacks += 1
                 f.last = now
         for m in msgs:
@@ -1523,7 +2005,7 @@ class FileReceiver:
     # -- commandes ---------------------------------------------------------
     def status(self) -> tuple:
         with self._lock:
-            active = [(f.name or "…", len(f.parts), f.total) for f in self._active.values()]
+            active = [(f.name or "…", f.got, f.total, f.mode) for f in self._active.values()]
             kept = [(n, len(d)) for n, d in self.kept]
         return active, kept
 
@@ -1550,6 +2032,9 @@ class FileReceiver:
         with self._lock:
             n = len(self.kept)
             self.kept.clear()
+            for f in self._active.values():
+                if f.sink:
+                    f.sink.abort()
             self._active.clear()
         return n
 
@@ -1748,10 +2233,14 @@ _SESSION_HEADER = "X-NeonRelay-Session"
 SILENCE_ALERT = 30.0   # s sans trame valide avant l'alerte locale
 
 
-def _channel_headers(key: Key, sid: str) -> dict:
+def _channel_headers(key: Key, sid: str, rate: int = 1) -> dict:
     # sid : identifiant aléatoire de CETTE session, le même sur les deux
     # connexions, pour que le serveur ne nous renvoie pas nos propres trames.
-    return {_PW_HEADER: key.password, _SESSION_HEADER: sid}
+    # rate : débit de session (« debit = ») ; absent = 1 (serveurs antérieurs).
+    h = {_PW_HEADER: key.password, _SESSION_HEADER: sid}
+    if rate != 1:
+        h["X-NeonRelay-Rate"] = str(rate)
+    return h
 
 
 def _read_exact(resp, n: int) -> bytes:
@@ -1764,11 +2253,11 @@ def _read_exact(resp, n: int) -> bytes:
     return buf
 
 
-def _channel_down(key: Key, sid: str, on_frame, on_ready) -> None:
+def _channel_down(key: Key, sid: str, on_frame, on_ready, rate: int = 1) -> None:
     """Voie descendante : le serveur écrit des trames à chaque tic (vraies + bruit)."""
     conn = connect(key)
     try:
-        conn.request("GET", f"/channel/{key.token}", headers=_channel_headers(key, sid))
+        conn.request("GET", f"/channel/{key.token}", headers=_channel_headers(key, sid, rate))
         resp = conn.getresponse()
         if resp.status != 200:
             raise RuntimeError(_http_error(resp.status))
@@ -1785,9 +2274,11 @@ class Outbox:
     """Trames à envoyer. Vide => une fausse trame part à la place : le débit montant
     ne dépend jamais de ce que tu écris."""
 
-    def __init__(self, codec: FrameCodec, address: bytes) -> None:
+    def __init__(self, codec: FrameCodec, address: bytes, rate: int = 1) -> None:
         self._codec = codec
         self._address = address
+        self.rate = rate         # trames par tic (débit de session)
+        self._since_fake = 0     # tics depuis notre dernière fausse trame en tête de tic
         self._q: collections.deque = collections.deque()
         self._lock = threading.Lock()
         self.files = None        # FileSender : sert quand aucun message n'attend
@@ -1805,20 +2296,54 @@ class Outbox:
     def cancel_stash(self) -> None:
         """$/stashserver cancel : une fausse trame, marquée « oublier »."""
         with self._lock:
-            self._q.append((CTL_CANCEL, self._codec.fake(self._address)))
+            self._q.append((CTL_CANCEL, self._codec.fake(self._address, self.rate)))
 
-    def take(self) -> tuple:
-        """(octet de contrôle, trame, vraie ?)."""
+    def take(self, file_ok: bool = True) -> tuple:
+        """(octet de contrôle, trame, vraie ?). file_ok : un morceau de fichier
+        peut-il partir à cette place (budget du tic) ?"""
         with self._lock:
             if self._q:
                 ctl, frame = self._q.popleft()
                 return ctl, frame, True
         files = self.files
-        if files is not None:
+        if files is not None and file_ok:
             frame = files.next_frame()       # hors du verrou (FileSender a le sien)
             if frame is not None:
                 return CTL_RELAY, frame, True
-        return CTL_RELAY, self._codec.fake(self._address), False
+        return CTL_RELAY, self._codec.fake(self._address, self.rate), False
+
+    FAKE_EVERY = 10          # une fausse trame en tête de tic au moins toutes les 2 s
+
+    def take_tick(self) -> list:
+        """Les « débit » trames de ce tic, vraies d'abord (au plus real_cap(),
+        voir FileSender), puis fausses. Au moins une fausse trame en TÊTE de tic
+        toutes les FAKE_EVERY : elle annonce notre adresse et notre débit à
+        tous, même aux sessions lentes, pendant un long transfert."""
+        files = self.files
+        cap = min(files.real_cap() if files is not None else self.rate, self.rate)
+        fake = lambda: (CTL_RELAY, self._codec.fake(self._address, self.rate), False)  # noqa: E731
+        out = []
+        self._since_fake += 1
+        if self._since_fake >= self.FAKE_EVERY:
+            out.append(fake())
+        while len(out) < cap:
+            item = None
+            with self._lock:
+                if self._q:
+                    ctl, frame = self._q.popleft()
+                    item = (ctl, frame, True)
+            if item is None and files is not None:
+                frame = files.next_frame()
+                if frame is not None:
+                    item = (CTL_RELAY, frame, True)
+            if item is None:
+                break
+            out.append(item)
+        while len(out) < self.rate:
+            out.append(fake())
+        if not out[0][2]:
+            self._since_fake = 0
+        return out
 
     def give_back(self, ctl: int, frame: bytes) -> None:
         with self._lock:
@@ -1834,24 +2359,26 @@ class Outbox:
 
 
 def _channel_up(key: Key, sid: str, outbox: Outbox, stop: threading.Event) -> None:
-    """Voie montante : UNE requête chunked, une trame de 512 octets par tic."""
+    """Voie montante : UNE requête chunked ; à chaque tic, « débit » trames de
+    512 octets (chacune précédée de son octet de contrôle), en un seul morceau."""
     conn = connect(key)
     try:
         conn.putrequest("POST", f"/channel/{key.token}", skip_accept_encoding=True)
-        for name, value in _channel_headers(key, sid).items():
+        for name, value in _channel_headers(key, sid, outbox.rate).items():
             conn.putheader(name, value)
         conn.putheader("Content-Type", "application/octet-stream")
         conn.putheader("Transfer-Encoding", "chunked")
         conn.endheaders()
-        head = b"%X\r\n" % (1 + FRAME_BYTES)   # octet de contrôle + trame
+        head = b"%X\r\n" % (outbox.rate * (1 + FRAME_BYTES))   # octets de contrôle + trames
         next_tick = time.monotonic()
         while not stop.is_set():
-            ctl, frame, real = outbox.take()
+            batch = outbox.take_tick()
             try:
-                conn.send(head + bytes((ctl,)) + frame + b"\r\n")
+                conn.send(head + b"".join(bytes((ctl,)) + frame for ctl, frame, _ in batch) + b"\r\n")
             except Exception:
-                if real:
-                    outbox.give_back(ctl, frame)  # renvoyée après reconnexion
+                for ctl, frame, real in reversed(batch):
+                    if real:
+                        outbox.give_back(ctl, frame)  # renvoyées après reconnexion
                 raise
             next_tick += TICK
             delay = next_tick - time.monotonic()
@@ -1902,10 +2429,13 @@ OPTIONS_TEXT = """\
                             la même commande remet à zéro / dead man: destroyed unless reset in time;
                             the same command resets it
    $/deadman -c <mdp>       annuler l'homme mort / cancel the dead man
-   $/sendfile <chemin>      envoyer un fichier ou un dossier (compressé en .zip) aux présents ;
-                            1 Mio max, ~10 min/Mio, au rythme constant
-                            send a file or a folder (zipped) to peers online; 1 MiB max, ~10 min/MiB
-   $/sendfile cancel        annuler les envois de fichiers / cancel file sending
+   $/sendfile <chemin>      envoyer un fichier ou un dossier (en .zip, sans les fichiers cachés)
+                            aux présents, FURTIVEMENT : au débit de session, invisible sur le réseau
+                            send a file or a folder (zipped, hidden files skipped), STEALTHILY
+   $/sendfile --rapide <c>  à PLEINE VITESSE, mais VISIBLE : un observateur voit le transfert et sa taille
+                            at FULL SPEED, but VISIBLE: an observer sees the transfer and its size
+   $/sendfile --tout <dos.> dossier AVEC ses fichiers cachés (.ssh…) / folder WITH hidden files
+   $/sendfile cancel        annuler les envois furtifs / cancel stealth sending
    $/files                  fichiers reçus, en cours, en attente / received, in progress, queued
    $/save <n> [chemin]      enregistrer le fichier reçu n (jamais d'écrasement) / save received file n
    $/files clear            oublier les fichiers reçus non enregistrés / forget unsaved received files
@@ -2051,12 +2581,18 @@ def run_channel(key: Key, pin: str = "", e2e: bytes | None = None) -> int:
     print("   Tape un message puis Entrée pour l'envoyer ; Ctrl+C pour quitter.")
     print("   Commandes / Commands : $/options\n")
 
+    config = load_config()
+    rate = config["debit"]
+    if rate != 1:
+        up = rate * (1 + FRAME_BYTES) / TICK / 1024
+        print(f"   Débit de session / Session rate : {rate} ({rate_label(rate)}) — ~{up:.0f} Kio/s montants, "
+              f"~{2 * up:.0f} Kio/s descendants, en permanence / continuously.\n")
     sid = secrets.token_hex(16)
     inbox = Inbox()
-    outbox = Outbox(codec, inbox.address)
-    files_out = FileSender(codec, inbox.address, _say)
+    outbox = Outbox(codec, inbox.address, rate)
+    files_out = FileSender(codec, inbox.address, _say, rate, inbox.peer_rate, inbox.recipients)
     outbox.files = files_out
-    files_in = FileReceiver(codec, inbox, outbox, _say, load_config())
+    files_in = FileReceiver(codec, inbox, outbox, _say, config, key)
     stop = threading.Event()
     ready = threading.Event()
     fatal: list[str] = []
@@ -2128,7 +2664,7 @@ def run_channel(key: Key, pin: str = "", e2e: bytes | None = None) -> int:
                 delay = 2
 
     threading.Thread(target=run_with_retry, daemon=True, name="down",
-                     args=(lambda: _channel_down(key, sid, on_frame, ready.set), "réception")).start()
+                     args=(lambda: _channel_down(key, sid, on_frame, ready.set, rate), "réception")).start()
     ready.wait(20)
     if fatal or not ready.is_set():
         print(f"❌ {fatal[0] if fatal else 'serveur injoignable'}")
@@ -2296,39 +2832,72 @@ def run_channel(key: Key, pin: str = "", e2e: bytes | None = None) -> int:
     exit_warned = [False]
 
     def sendfile(arg: str) -> None:
+        words = arg.split(" ")
+        fast = hidden = False
+        while words and words[0].lower() in ("--rapide", "--fast", "--tout", "--all", ""):
+            w = words.pop(0).lower()
+            fast |= w in ("--rapide", "--fast")
+            hidden |= w in ("--tout", "--all")
+        arg = " ".join(words).strip()
         if arg.lower() == "cancel":
             n = files_out.cancel()
             print(f"   🗑️  {n} envoi(s) annulé(s) / sending cancelled.")
             return
-        path = os.path.expanduser(arg.strip().strip('"').strip("'"))
+        path = os.path.expanduser(arg.strip('"').strip("'"))
         if not path:
-            print("   Usage : $/sendfile <chemin / path>  ·  $/sendfile cancel")
+            print("   Usage : $/sendfile [--rapide] [--tout] <chemin / path>  ·  $/sendfile cancel")
             return
         recipients = inbox.recipients()
         if not recipients:
             print("⚠️  aucun correspondant en ligne : fichier non envoyé / no peer online: not sent.")
             return
+        if fast:
+            print("⚡ MODE RAPIDE : le contenu reste chiffré de bout en bout, MAIS un observateur du réseau\n"
+                  "   (fournisseur d'accès, hébergeur, opérateur) verra qu'un transfert a lieu, sa taille\n"
+                  "   presque exacte, l'heure, et pourra relier ton poste à celui qui reçoit.\n"
+                  "   FAST MODE: content stays end-to-end encrypted, BUT a network observer will see that a\n"
+                  "   transfer happens, its near-exact size, the time, and can link you to the receiver.")
+            if input("   Entrée pour continuer, autre chose pour annuler / "
+                     "Enter to go on, anything else to cancel : ") != "":
+                print("   Annulé / Cancelled.")
+                return
+        source = None
         try:
             if os.path.isdir(path):
-                print("   🗜️  dossier : compression en mémoire… / folder: compressing in memory…")
-                name, data, count = zip_folder(path)
-                print(f"   {count} fichier(s) → {name} ({format_size(len(data))})")
+                print("   🗜️  dossier : compression… / folder: compressing…", flush=True)
+                source, count, skipped, spilled = zip_folder(path, hidden)
+                print(f"   {count} fichier(s) → {source.name} ({format_size(source.size)})"
+                      + (f" ; {skipped} caché(s) ignoré(s) (.ssh…), $/sendfile --tout pour les inclure / "
+                         f"{skipped} hidden skipped" if skipped else "")
+                      + ("\n   (zip gros : fichier temporaire, effacé à la fin / big zip: temp file, "
+                         "deleted afterwards)" if spilled else ""))
             elif os.path.isfile(path):
-                if os.path.getsize(path) > FILE_MAX_BYTES:
-                    raise ValueError(f"fichier trop gros / file too big ({format_size(FILE_MAX_BYTES)} max)")
-                with open(path, "rb") as fh:
-                    data = fh.read(FILE_MAX_BYTES + 1)
-                name = os.path.basename(path)
+                source = FileSource.from_path(path)
             else:
                 raise ValueError(f"introuvable / not found : {path}")
-            job = files_out.add(name, data, recipients)
+            job = files_out.add(source, recipients, MODE_FAST if fast else MODE_STEALTH)
         except (ValueError, OSError) as exc:
+            if source is not None:
+                source.close()
             print(f"❌ {exc}")
             return
+        if fast:
+            outbox.put([files_out.meta_frame(job)])
+            print(f"   ⚡📎 {job.name} ({format_size(job.size)}) → {len(job.recipients)} correspondant(s), "
+                  f"à pleine vitesse / at full speed")
+            threading.Thread(target=send_fast, args=(key, job, _say, files_out.fast_done),
+                             daemon=True, name="bulk-out").start()
+            return
+        r = files_out.eta_rate(job.recipients)
         ahead = files_out.busy() - 1
-        print(f"   📎 {job.name} ({format_size(len(data))}) → {len(job.recipients)} correspondant(s), "
-              f"~{transfer_eta(job.total + 1)}" + (f" après {ahead} autre(s) / after {ahead} other(s)" if ahead else "")
+        eta_s = (job.total + 1) * TICK / r
+        print(f"   📎 {job.name} ({format_size(job.size)}) → {len(job.recipients)} correspondant(s), "
+              f"~{transfer_eta(job.total + 1, r)} au débit {r} ({rate_label(r)})"
+              + (f" après {ahead} autre(s) / after {ahead} other(s)" if ahead else "")
               + "\n      Les messages tapés passent devant / typed messages go first.")
+        if eta_s > 3600:
+            print("   💡 Plus vite / Faster : « debit = 10 ou 50 » dans neonrelay.conf (discret, les deux côtés),\n"
+                  "      ou $/sendfile --rapide (visible). Les deux correspondants doivent rester connectés.")
 
     def show_files() -> None:
         active, kept = files_in.status()
@@ -2337,13 +2906,18 @@ def run_channel(key: Key, pin: str = "", e2e: bytes | None = None) -> int:
             print("   Aucun fichier / No file.")
         for i, (n, size) in enumerate(kept, 1):
             print(f"   {i}. {n} ({format_size(size)}) — $/save {i}")
-        for n, got, total in active:
-            print(f"   📥 {n} : {got}/{total} trames / frames")
-        for n, size, sent, total, ok, rcpt, current in out:
-            state = f"{sent}/{total} trames, {ok}/{rcpt} confirmé(s)" if current else "en attente / queued"
+        for n, got, total, m in active:
+            print(f"   {'⚡' if m == MODE_FAST else ''}📥 {n} : "
+                  + ("flux rapide / fast stream" if m == MODE_FAST else f"{got}/{total} trames / frames"))
+        for n, size, sent, total, ok, rcpt, current, kind in out:
+            if kind == "rapide":
+                state = f"flux rapide, {ok}/{rcpt} confirmé(s)"
+            else:
+                state = f"{sent}/{total} trames, {ok}/{rcpt} confirmé(s)" if current else "en attente / queued"
             print(f"   📤 {n} ({format_size(size)}) : {state}")
         cfg = files_in.config
         print(f"   Enregistrement / Saving : {'automatique' if cfg['autosave'] else '$/save'} → {cfg['dossier']}\n"
+              f"   Débit / Rate : {rate} ({rate_label(rate)})\n"
               f"   Config : {config_path()}")
 
     def command(line: str) -> bool:
@@ -2451,7 +3025,8 @@ def run_channel(key: Key, pin: str = "", e2e: bytes | None = None) -> int:
                 waiting = len(stash)
             print(f"   État / Status : {len(inbox.recipients())} en ligne / online · "
                   f"{waiting} en attente ici / waiting here · {mode} · "
-                  f"fichiers / files : {'autosave' if files_in.config['autosave'] else '$/save'}")
+                  f"fichiers / files : {'autosave' if files_in.config['autosave'] else '$/save'} · "
+                  f"débit / rate {rate} ({rate_label(rate)})")
         else:
             print(f"⚠️  commande inconnue / unknown command : {CMD_PREFIX}{name} — voir / see $/options")
         return False
@@ -2669,6 +3244,7 @@ def cmd_config(_args) -> int:
     print(f"Fichier / File : {path}")
     print(f"  autosave = {'true' if cfg['autosave'] else 'false'}")
     print(f"  dossier  = {cfg['dossier']}")
+    print(f"  debit    = {cfg['debit']}  ({rate_label(cfg['debit'])} ; 1, 10 ou 50)")
     return 0
 
 

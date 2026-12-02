@@ -52,15 +52,34 @@ from ..ratelimit import RateLimiter
 router = APIRouter(prefix="/channel", tags=["channel"])
 
 _SESSION_HEADER = "x-neonrelay-session"
+_RATE_HEADER = "x-neonrelay-rate"
 _SESSION_RE = re.compile(r"^[0-9a-f]{32}$")
 
 CTL_RELAY, CTL_STASH, CTL_CANCEL, CTL_STASH_MORE = 0, 1, 2, 3
 
-# Débit montant toléré par boîte (toutes sessions confondues). Un client honnête
-# envoie 1/TICK trames par seconde ; au-delà, la connexion est coupée.
-frame_limiter = RateLimiter(
-    settings.CHANNEL_FRAME_RATE, settings.CHANNEL_FRAME_BURST, settings.RATE_RETRY_MAX
-)
+# Débit montant toléré, PAR SESSION et selon son débit annoncé : un client
+# honnête envoie débit / TICK trames par seconde ; au-delà, la connexion est
+# coupée. (Avant les débits de session : un plafond par boîte, CHANNEL_FRAME_RATE.)
+_limiters: dict[int, RateLimiter] = {}
+
+
+def _limiter(rate: int) -> RateLimiter:
+    lim = _limiters.get(rate)
+    if lim is None:
+        per_s = rate / settings.CHANNEL_TICK
+        base = settings.CHANNEL_FRAME_RATE / 4   # 5 trames/s au débit 1, comme avant
+        lim = _limiters[rate] = RateLimiter(max(per_s * 1.5, base * rate),
+                                            max(per_s * 3, settings.CHANNEL_FRAME_BURST * rate / 2),
+                                            settings.RATE_RETRY_MAX)
+    return lim
+
+
+def _rate(request: Request) -> int:
+    """Débit de session (1 par défaut : anciens clients)."""
+    raw = request.headers.get(_RATE_HEADER, "1").strip()
+    if not raw.isdigit() or int(raw) not in settings.CHANNEL_RATES:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unsupported rate.")
+    return int(raw)
 
 
 class ChannelBroker:
@@ -68,6 +87,7 @@ class ChannelBroker:
 
     def __init__(self) -> None:
         self._subs: dict[str, dict[str, asyncio.Queue]] = {}
+        self._rates: dict[asyncio.Queue, int] = {}
         self._senders: dict[str, set[str]] = {}
 
     def listening(self, token_id: str, session: str) -> bool:
@@ -86,23 +106,31 @@ class ChannelBroker:
             if not s:
                 del self._senders[token_id]
 
-    def subscribe(self, token_id: str, session: str) -> asyncio.Queue:
-        queue: asyncio.Queue = asyncio.Queue(maxsize=settings.CHANNEL_QUEUE_FRAMES)
+    def subscribe(self, token_id: str, session: str, rate: int = 1) -> asyncio.Queue:
+        queue: asyncio.Queue = asyncio.Queue(maxsize=settings.CHANNEL_QUEUE_FRAMES * rate)
         self._subs.setdefault(token_id, {})[session] = queue
+        self._rates[queue] = rate
         return queue
 
     def unsubscribe(self, token_id: str, session: str, queue: asyncio.Queue) -> None:
         subs = self._subs.get(token_id)
+        self._rates.pop(queue, None)
         if subs and subs.get(session) is queue:
             del subs[session]
             if not subs:
                 del self._subs[token_id]
 
-    def publish(self, token_id: str, frame: bytes, sender: str) -> int:
+    def publish(self, token_id: str, frame: bytes, sender: str, position: int = 0) -> int:
+        """position : rang de la trame dans le tic de son expéditeur (0..débit-1).
+        Un auditeur de débit r ne reçoit que les positions < r : un émetteur
+        rapide ne noie pas un auditeur lent. Les clients mettent leurs vraies
+        trames en tête de tic ; la règle ne regarde jamais le contenu."""
         delivered = 0
         for session, queue in list(self._subs.get(token_id, {}).items()):
             if session == sender:
                 continue  # pas d'écho vers l'expéditeur
+            if position >= self._rates.get(queue, 1):
+                continue
             try:
                 queue.put_nowait(frame)
                 delivered += 1
@@ -137,6 +165,7 @@ async def _authenticate(token_id: str, request: Request):
 @router.get("/{token_id}")
 async def channel_down(token_id: str, request: Request):
     sid = _session_id(request)
+    rate = _rate(request)
     token = await _authenticate(token_id, request)
     # Vérifications et inscription sans « await » entre elles : atomiques pour
     # la boucle asyncio (pas de course entre deux connexions simultanées).
@@ -145,10 +174,10 @@ async def channel_down(token_id: str, request: Request):
     if channel_broker.listeners(token.id) >= settings.CHANNEL_MAX_LISTENERS:
         log_action("channel.down.refused", token=token.id, reason="cap")
         raise _refuse(status.HTTP_429_TOO_MANY_REQUESTS, "Too many listeners for this box.")
-    queue = channel_broker.subscribe(token.id, sid)
+    queue = channel_broker.subscribe(token.id, sid, rate)
     for held in channel_stash.pop_for(token.id, sid):  # $/stashserver : livré d'abord
         queue.put_nowait(held)
-    frame, slots, tick = settings.CHANNEL_FRAME_BYTES, settings.CHANNEL_SLOTS, settings.CHANNEL_TICK
+    frame, slots, tick = settings.CHANNEL_FRAME_BYTES, settings.CHANNEL_SLOTS * rate, settings.CHANNEL_TICK
     log_action("channel.down.start", token=token.id)
 
     async def frames():
@@ -186,6 +215,8 @@ async def channel_down(token_id: str, request: Request):
 @router.post("/{token_id}")
 async def channel_up(token_id: str, request: Request):
     sid = _session_id(request)
+    rate = _rate(request)
+    limiter = _limiter(rate)
     token = await _authenticate(token_id, request)
     senders = channel_broker.senders(token.id)
     if sid in senders:
@@ -197,6 +228,7 @@ async def channel_up(token_id: str, request: Request):
     size = settings.CHANNEL_FRAME_BYTES
     unit = 1 + size                       # octet de contrôle + trame
     buf = bytearray()
+    position = 0                          # rang dans le tic courant de cet émetteur
     log_action("channel.up.start", token=token.id)
     reason = "closed"
     try:
@@ -208,7 +240,8 @@ async def channel_up(token_id: str, request: Request):
             while len(buf) >= unit:
                 ctl, frame = buf[0], bytes(buf[1:unit])
                 del buf[:unit]
-                if frame_limiter.check(token.id):
+                pos, position = position, (position + 1) % rate
+                if limiter.check(f"{token.id}:{sid}"):
                     reason = "throttled"
                     return Response(status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                                     headers={"Connection": "close"})
@@ -220,9 +253,9 @@ async def channel_up(token_id: str, request: Request):
                 elif ctl == CTL_CANCEL:
                     channel_stash.clear(token.id)
                     log_action("channel.stash.cancel", token=token.id)
-                    channel_broker.publish(token.id, frame, sid)
+                    channel_broker.publish(token.id, frame, sid, pos)
                 elif ctl == CTL_RELAY:
-                    channel_broker.publish(token.id, frame, sid)
+                    channel_broker.publish(token.id, frame, sid, pos)
                 else:
                     reason = "bad-control"
                     return Response(status_code=status.HTTP_400_BAD_REQUEST,
@@ -231,5 +264,6 @@ async def channel_up(token_id: str, request: Request):
         pass
     finally:
         channel_broker.drop_sender(token.id, sid)
+        limiter.forget(f"{token.id}:{sid}")
         log_action("channel.up.stop", token=token.id, reason=reason)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

@@ -28,8 +28,10 @@ un message qui commence vraiment par `$/`.
 | `$/selfdestruct <durée>` | La boîte sera **détruite** dans `30m`, `2h`, `3d`, `1d12h`… (heure du **serveur**, qui le fait même si plus personne n'est connecté). On peut seulement **avancer** l'échéance, jamais la reculer : une clé saisie ne prolonge pas la boîte. Sans durée : temps restant |
 | `$/deadman <durée> <mot de passe>` | **Homme mort** : la boîte est détruite si personne ne remet le compteur à zéro avant l'échéance. La 1re fois, arme l'homme mort avec ce mot de passe (8 caractères au moins, haché sur le serveur, distinct de la clé) ; ensuite, la même commande avec le même mot de passe **remet le compteur à zéro** (« ✅ compteur remis à zéro »). La ligne tapée est effacée de l'écran ; sans mot de passe sur la ligne, il est demandé masqué |
 | `$/deadman -c <mot de passe>` · `$/deadman` | Annuler l'homme mort (mot de passe requis) · voir le temps restant. Mot de passe faux : 5 essais, puis 1 par minute |
-| `$/sendfile <chemin>` | Envoie un fichier — ou un **dossier**, compressé automatiquement en `nom.zip` en mémoire (rien sur disque ; liens symboliques ignorés ; date neutre 1980 sur chaque entrée pour ne pas trahir l'heure du poste ; 64 Mio lus et 10 000 fichiers au plus) — (**1 Mio au plus**, après compression) aux correspondants en ligne, **au rythme constant** : il prend la place des fausses trames, rien ne change sur le réseau ni pour le serveur. ~1,8 Ko/s, soit ~1 min pour 100 Kio et ~10 min pour 1 Mio. Les messages tapés pendant l'envoi passent devant. Morceaux perdus réclamés et renvoyés automatiquement ; fichier vérifié (taille + SHA-256) à l'arrivée. Chemin entre guillemets accepté (glisser-déposer). 4 fichiers en file au plus |
-| `$/sendfile cancel` | Annule les envois de fichiers (les destinataires oublient le fichier partiel) |
+| `$/sendfile <chemin>` | Envoie un fichier — ou un **dossier**, compressé en `nom.zip` (en mémoire, ou fichier temporaire effacé à la fin s'il dépasse 64 Mio ; liens symboliques ignorés ; **fichiers cachés `.ssh`, `.bash_history`… ignorés** ; date neutre 1980 sur chaque entrée pour ne pas trahir l'heure du poste) — **4 Gio au plus**, **furtivement** : au débit de session (voir « Furtivité ») aux correspondants en ligne, **au rythme constant** : il prend la place des fausses trames, rien ne change sur le réseau ni pour le serveur. ~1,8 Ko/s, soit ~1 min pour 100 Kio et ~10 min pour 1 Mio. Les messages tapés pendant l'envoi passent devant. Morceaux perdus réclamés et renvoyés automatiquement ; fichier vérifié (taille + SHA-256) à l'arrivée. Chemin entre guillemets accepté (glisser-déposer). 4 fichiers en file au plus |
+| `$/sendfile --rapide <chemin>` | **À pleine vitesse, mais visible** : flux direct chiffré de bout en bout. Un avertissement s'affiche ; Entrée pour confirmer |
+| `$/sendfile --tout <dossier>` | Dossier **avec** ses fichiers cachés |
+| `$/sendfile cancel` | Annule les envois furtifs (les destinataires effacent le fichier partiel) |
 | `$/files` · `$/files clear` | Fichiers reçus (numérotés), en cours, en attente d'envoi, et réglage d'enregistrement · oublier les fichiers reçus non enregistrés |
 | `$/save <n> [chemin]` | Enregistre le fichier reçu n° n (dans `dossier`, dans un dossier donné, ou sous un nom donné), puis l'oublie de la RAM. **Jamais d'écrasement** : `nom (1).ext`… |
 | `$/online` | Nombre de correspondants en ligne |
@@ -42,6 +44,20 @@ un message qui commence vraiment par `$/`.
 Ce que le serveur apprend avec `$/stashserver` : qu'un message attend dans la
 boîte, jamais son contenu. Sur le réseau, rien ne le distingue du trafic normal
 (chaque trame montante porte un octet de contrôle, taille constante).
+### Furtivité des fichiers / File stealth
+
+| Niveau | Réglage | Vitesse | Ce qu'un observateur du réseau apprend |
+|---|---|---|---|
+| 1. Furtif (défaut) | `debit = 1` | ~1,8 Ko/s (1 Mio ≈ 10 min, 100 Mio ≈ 16 h) | **Rien** : débit plat, qu'un fichier passe ou non |
+| 2. Discret | `debit = 10` ou `50` | ~18 ou ~90 Ko/s (100 Mio ≈ 1 h 35 ou ≈ 19 min) | Que ta session est à haut débit, dès sa connexion — pas **quand** ni **si** un fichier passe |
+| 4. Rapide | `$/sendfile --rapide` | Débit du VPS (Mo/s) | Qu'un transfert a lieu, sa taille, l'heure, et — en rapprochant les deux pics — **qui le reçoit** |
+
+Dans tous les cas, le **contenu** reste chiffré de bout en bout. Le débit de
+session coûte de la bande passante **en permanence**, même sans rien envoyer :
+`debit = 50` ≈ 130 Kio/s montants et 250 Kio/s descendants. Un fichier part au
+débit du plus lent des présents (chacun annonce le sien dans ses fausses
+trames). Les deux correspondants doivent rester connectés jusqu'au bout.
+
 ### Fichiers reçus / Received files
 
 Réglage dans un fichier de config **facultatif**, hors du dossier d'installation
@@ -50,10 +66,15 @@ chemin — Linux `~/.config/neonrelay/neonrelay.conf`, Windows
 `%APPDATA%\NeonRelay\neonrelay.conf`.
 
 ```ini
-autosave = false   # défaut : le fichier reçu reste en RAM jusqu'à « $/save » (perdu à la fermeture)
+autosave = false   # défaut : un fichier reçu de 8 Mio au plus reste en RAM jusqu'à « $/save »
                    # true : écrit dès qu'il est complet et vérifié
 dossier = ~/Downloads/NeonRelay   # défaut : Téléchargements/NeonRelay
+debit = 1          # 1 furtif (défaut), 10 ou 50 discret (voir ci-dessus)
 ```
+
+Au-delà de 8 Mio, un fichier reçu est toujours écrit dans `dossier` au fil de
+l'eau (`nom.part`, renommé une fois vérifié, effacé sinon ; refusé si le disque
+n'a pas la place).
 
 Le nom vient du correspondant : il est nettoyé (pas de chemin, pas de caractère
 de contrôle ni d'inversion bidi U+202E qui maquillerait `photo‮gpj.exe`, pas de
@@ -61,8 +82,8 @@ nom réservé Windows). Fichier écrit en `600` ; sous Windows, il porte la marq
 « venu d'Internet » (SmartScreen, mode protégé d'Office). **Un fichier reçu
 n'est jamais ouvert ni exécuté par le client** — se méfier d'un exécutable ou
 d'un document à macros, même venant d'un membre de la boîte.
-Un client antérieur ignore les trames de fichier (format v3) : mettre à jour
-tous les postes.
+Un client antérieur ignore les trames de fichier (format v4) : mettre à jour
+tous les postes, et le serveur (débits de session, `/bulk`).
 
 `$/abort` et `$/zeroize` : Python ne garantit pas l'effacement réel de la mémoire ; le client
 lâche les clés et se termine aussitôt. Fermer la console : Windows, la fenêtre ;

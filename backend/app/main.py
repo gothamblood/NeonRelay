@@ -6,6 +6,7 @@ and no route-ordering hazard:
   * /listen/{token}     -- owner streams it live (also flushes a held __stash)
   * /config/...         -- owner creates and manages tokens
   * /channel/{token}    -- noisy channel: constant-size, constant-rate frames
+  * /bulk/{token}/{id}  -- fast file transfer ($/sendfile --rapide), RAM pass-through
 """
 
 import asyncio
@@ -18,7 +19,7 @@ from .admin import ensure_admin
 from .config import settings
 from .database import init_db
 from .logging_setup import configure_logging, log_action
-from .routes import capture, channel, tokens
+from .routes import bulk, capture, channel, tokens
 
 
 @asynccontextmanager
@@ -59,3 +60,5 @@ app.include_router(tokens.listen_router)  # /listen/...
 app.include_router(capture.router)  # /relay/...
 # Noisy channel: fixed-size frames at a fixed pace, both directions.
 app.include_router(channel.router)  # /channel/...
+# Fast file transfer: end-to-end encrypted bytes passed through, never stored.
+app.include_router(bulk.router)  # /bulk/...
